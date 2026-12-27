@@ -1,0 +1,345 @@
+namespace raft.confchange
+
+priv fn change(change_type: raft.raftpb.ConfChangeType, id: u64) -> raft.raftpb.ConfChangeSingle {
+    raft.raftpb.ConfChangeSingle { change_type: .Some(change_type), node_id: .Some(id) }
+}
+
+priv fn voter(id: u64) -> raft.raftpb.ConfChangeSingle {
+    change(.ConfChangeAddNode, id)
+}
+
+priv fn learner(id: u64) -> raft.raftpb.ConfChangeSingle {
+    change(.ConfChangeAddLearnerNode, id)
+}
+
+priv fn removed(id: u64) -> raft.raftpb.ConfChangeSingle {
+    change(.ConfChangeRemoveNode, id)
+}
+
+priv fn apply_simple(mut changer: Changer, changes: Vec<raft.raftpb.ConfChangeSingle>) fails { ConfChangeError } {
+    let (config, progress) = changer.simple(changes)?
+    changer.commit(move config, move progress)
+}
+
+priv fn apply_enter(mut changer: Changer, auto_leave: bool, changes: Vec<raft.raftpb.ConfChangeSingle>) fails { ConfChangeError } {
+    let (config, progress) = changer.enter_joint(auto_leave, changes)?
+    changer.commit(move config, move progress)
+}
+
+priv fn apply_leave(mut changer: Changer) fails { ConfChangeError } {
+    let (config, progress) = changer.leave_joint()?
+    changer.commit(move config, move progress)
+}
+
+priv fn check_fixture(path: str, expected_cases: u64) needs { std.sys.Host } fails { raft.quorum_fixture.FixtureError, raft.test_paths.PathError, std.sys.IoError, std.Malformed, raft.raftpb.ConfChangeError, raft.tracker.TrackerError } {
+    let text = raft.test_paths.read_repository_text(path)?
+    let cases = raft.quorum_fixture.parse_fixture(text)?
+    assert cases.len() == expected_cases
+    let changer = raft.m5_driver.make_changer(0)
+    for case in cases {
+        let (_, actual) = raft.m5_driver.execute_command(mut changer, case.directive, case.input)?
+        let expected = std.text.join(case.expected, "\n")
+        expected.push("\n")
+        assert actual == expected
+    }
+}
+
+test "unchanged upstream joint autoleave fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/joint_autoleave.txt", 4)?
+    }
+}
+
+test "unchanged upstream joint idempotency fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/joint_idempotency.txt", 3)?
+    }
+}
+
+test "unchanged upstream joint learners next fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/joint_learners_next.txt", 3)?
+    }
+}
+
+test "unchanged upstream joint safety fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/joint_safety.txt", 15)?
+    }
+}
+
+test "unchanged upstream simple idempotency fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/simple_idempotency.txt", 11)?
+    }
+}
+
+test "unchanged upstream simple promote demote fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/simple_promote_demote.txt", 7)?
+    }
+}
+
+test "unchanged upstream simple safety fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/simple_safety.txt", 11)?
+    }
+}
+
+test "unchanged upstream update fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/update.txt", 3)?
+    }
+}
+
+test "unchanged upstream zero fixture replays every command" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/confchange/testdata/zero.txt", 1)?
+    }
+}
+
+priv fn simple_error(changer: Changer, changes: Vec<raft.raftpb.ConfChangeSingle>) -> str {
+    try {
+        let _ = changer.simple(changes)?
+        ""
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+priv fn enter_error(changer: Changer, auto_leave: bool, changes: Vec<raft.raftpb.ConfChangeSingle>) -> str {
+    try {
+        let _ = changer.enter_joint(auto_leave, changes)?
+        ""
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+priv fn leave_error(changer: Changer) -> str {
+    try {
+        let _ = changer.leave_joint()?
+        ""
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+test "simple and joint validation matches upstream errors and preserves input state" {
+    let changer = raft.m5_driver.make_changer(7)
+    assert enter_error(changer, false, []) == "can't make a zero-voter config joint"
+    assert leave_error(changer) == "can't leave a non-joint config"
+    assert simple_error(changer, [learner(1)]) == "removed all voters"
+    assert simple_error(changer, []) == "removed all voters"
+    assert changer.tracker.progress.len() == 0
+    apply_simple(mut changer, [voter(1)])?
+    assert changer.tracker.progress.get_view(1) is .Some(progress) && progress.next == 7 && progress.recent_active
+    let before = raft.tracker.tracker_canonical(changer.tracker)
+    assert simple_error(changer, [removed(1), voter(2)]) == "more than one voter changed without entering joint config"
+    assert raft.tracker.tracker_canonical(changer.tracker) == before
+    apply_enter(mut changer, true, [voter(2), learner(1)])?
+    assert raft.tracker.config_string(changer.tracker.config) == "voters=(2)&&(1) learners_next=(1) autoleave"
+    let joint = raft.tracker.tracker_canonical(changer.tracker)
+    assert enter_error(changer, false, []) == "config is already joint"
+    assert simple_error(changer, [voter(3)]) == "can't apply simple config change in joint config"
+    assert raft.tracker.tracker_canonical(changer.tracker) == joint
+    apply_leave(mut changer)?
+    assert raft.tracker.config_string(changer.tracker.config) == "voters=(2) learners=(1)"
+    assert changer.tracker.progress.get_view(1) is .Some(progress) && progress.is_learner && progress.next == 7
+    assert simple_error(changer, [change(.Unknown { value: 99 }, 2)]) == "unexpected conf type 99"
+}
+
+priv fn progress_map(ids: Vec<u64>, is_learner: bool) -> Map<u64, raft.tracker.Progress> {
+    let progress: Map<u64, raft.tracker.Progress> = Map.new()
+    for id in ids {
+        let value = raft.tracker.Progress.new(0, 1, move raft.tracker.Inflights.new(10, 0))
+        value.is_learner = is_learner
+        value.recent_active = true
+        progress.insert(id, value)
+    }
+    progress
+}
+
+priv fn invariant_error(config: raft.tracker.Config, progress: Map<u64, raft.tracker.Progress>) -> str {
+    try {
+        check_invariants(config, progress)?
+        ""
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+priv fn config_with(first: Vec<u64>, second: Vec<u64>) -> raft.tracker.Config {
+    raft.tracker.Config {
+        voters: raft.quorum.JointConfig {
+            first: raft.quorum.MajorityConfig.new(first),
+            second: raft.quorum.MajorityConfig.new(second),
+        },
+    }
+}
+
+test "configuration invariants report deterministic upstream validation errors" {
+    assert invariant_error(config_with([1], []), progress_map([], false)) == "no progress for 1"
+    let staged = config_with([1], [])
+    staged.learners_next = .Some(raft.quorum.MajorityConfig.new([2]).voters)
+    let staged_progress = progress_map([1, 2], false)
+    assert invariant_error(staged, staged_progress) == "2 is in LearnersNext, but not Voters[1]"
+    let staged_joint = config_with([1], [2])
+    staged_joint.learners_next = .Some(raft.quorum.MajorityConfig.new([2]).voters)
+    let joint_progress = progress_map([1], false)
+    let learner_progress = progress_map([2], true)
+    if learner_progress.get_cloned(2) is .Some(value) {
+        joint_progress.insert(2, value)
+    }
+    assert invariant_error(staged_joint, joint_progress) == "2 is in LearnersNext, but is already marked as learner"
+    let outgoing_learner = config_with([1], [2])
+    outgoing_learner.learners = .Some(raft.quorum.MajorityConfig.new([2]).voters)
+    assert invariant_error(outgoing_learner, joint_progress) == "2 is in Learners and Voters[1]"
+    let incoming_learner = config_with([1, 2], [])
+    incoming_learner.learners = .Some(raft.quorum.MajorityConfig.new([2]).voters)
+    assert invariant_error(incoming_learner, joint_progress) == "2 is in Learners and Voters[0]"
+    let unmarked = config_with([1], [])
+    unmarked.learners = .Some(raft.quorum.MajorityConfig.new([2]).voters)
+    let unmarked_progress = progress_map([1, 2], false)
+    assert invariant_error(unmarked, unmarked_progress) == "2 is in Learners, but is not marked as learner"
+    let automatic = config_with([1], [])
+    automatic.auto_leave = true
+    assert invariant_error(automatic, progress_map([1], false)) == "AutoLeave must be false when not joint"
+    let non_nil_next = config_with([1], [])
+    non_nil_next.learners_next = .Some(Set.new())
+    assert invariant_error(non_nil_next, progress_map([1], false)) == "cfg.LearnersNext must be nil when not joint"
+}
+
+priv fn restored(state: raft.raftpb.ConfState) -> Changer fails { ConfChangeError } {
+    let changer = raft.m5_driver.make_changer(10)
+    let (config, progress) = restore(changer, state)?
+    let result = raft.m5_driver.make_changer(10)
+    result.commit(move config, move progress)
+    result
+}
+
+priv fn assert_restore(state: raft.raftpb.ConfState) fails { ConfChangeError, raft.raftpb.ConfStateError } {
+    let expected = state.clone()
+    if expected.auto_leave is .None {
+        expected.auto_leave = .Some(false)
+    }
+    let result = restored(expected)?
+    let actual = result.tracker.conf_state()
+    expected.voters.sort()
+    expected.learners.sort()
+    expected.voters_outgoing.sort()
+    expected.learners_next.sort()
+    assert expected == actual
+    raft.raftpb.conf_state_equivalent(.Some(expected.clone()), .Some(actual.clone()))?
+    raft.raftpb.conf_state_equivalent(.Some(actual), .Some(expected))?
+}
+
+test "restore reproduces empty simple learner and joint conf states" {
+    assert_restore(raft.raftpb.ConfState {})?
+    assert_restore(raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    assert_restore(raft.raftpb.ConfState { voters: [1, 2, 3], learners: [4, 5, 6] })?
+    assert_restore(raft.raftpb.ConfState {
+        voters: [1, 2, 3],
+        learners: [5],
+        voters_outgoing: [1, 2, 4, 6],
+        learners_next: [4],
+        auto_leave: .Some(true),
+    })?
+}
+
+test "one thousand fixed-seed restore cases round trip through tracker conf state" {
+    let random: u64 = 5489
+    for _ in 0..1000 {
+        let state = raft.m5_driver.random_conf_state(mut random)
+        assert_restore(state)?
+    }
+}
+
+priv fn random_setup(mut random: u64) -> Vec<raft.raftpb.ConfChangeSingle> {
+    let changes: Vec<raft.raftpb.ConfChangeSingle> = [voter(1)]
+    let count = 1 + raft.deterministic.next(mut random) % 5
+    for _ in 0..count {
+        let id = 1 + raft.deterministic.next(mut random) % 5
+        changes.push(voter(id))
+    }
+    changes
+}
+
+priv fn random_changes(mut random: u64) -> Vec<raft.raftpb.ConfChangeSingle> {
+    let changes: Vec<raft.raftpb.ConfChangeSingle> = []
+    let count = 1 + raft.deterministic.next(mut random) % 9
+    for _ in 0..count {
+        let id = 2 + raft.deterministic.next(mut random) % 9
+        let raw = (raft.deterministic.next(mut random) % 4).to_i32()
+        changes.push(change(raft.raftpb.conf_change_type_from_number(raw), id))
+    }
+    changes
+}
+
+priv fn run_simple(mut changer: Changer, setup: Vec<raft.raftpb.ConfChangeSingle>, changes: Vec<raft.raftpb.ConfChangeSingle>) fails { ConfChangeError } {
+    for change in setup {
+        apply_simple(mut changer, [change.clone()])?
+    }
+    for change in changes {
+        apply_simple(mut changer, [change.clone()])?
+    }
+}
+
+priv fn run_joint(mut changer: Changer, setup: Vec<raft.raftpb.ConfChangeSingle>, changes: Vec<raft.raftpb.ConfChangeSingle>) fails { ConfChangeError } {
+    for change in setup {
+        apply_simple(mut changer, [change.clone()])?
+    }
+    let (joint_config, joint_progress) = changer.enter_joint(false, changes)?
+    let (auto_config, auto_progress) = changer.enter_joint(true, changes)?
+    auto_config.auto_leave = false
+    let expected = raft.tracker.tracker_canonical(raft.tracker.ProgressTracker {
+        config: joint_config.clone(),
+        progress: joint_progress.clone(),
+        max_inflight: 10,
+    })
+    let actual = raft.tracker.tracker_canonical(raft.tracker.ProgressTracker {
+        config: auto_config,
+        progress: auto_progress,
+        max_inflight: 10,
+    })
+    assert expected == actual
+    let first_joint_config = joint_config.clone()
+    let first_joint_progress = joint_progress.clone()
+    changer.commit(move first_joint_config, move first_joint_progress)
+    let (first_config, first_progress) = changer.leave_joint()?
+    changer.commit(move joint_config, move joint_progress)
+    let (second_config, second_progress) = changer.leave_joint()?
+    let first = raft.tracker.tracker_canonical(raft.tracker.ProgressTracker {
+        config: first_config,
+        progress: first_progress,
+        max_inflight: 10,
+    })
+    changer.commit(move second_config, move second_progress)
+    let second = raft.tracker.tracker_canonical(changer.tracker)
+    assert first == second
+}
+
+test "one thousand fixed-seed quick cases equate simple and joint changes" {
+    let random: u64 = 5489
+    for _ in 0..1000 {
+        let setup = random_setup(mut random)
+        let changes = random_changes(mut random)
+        let simple = raft.m5_driver.make_changer(10)
+        let joint = raft.m5_driver.make_changer(10)
+        run_simple(mut simple, setup, changes)?
+        run_joint(mut joint, setup, changes)?
+        assert raft.tracker.tracker_canonical(simple.tracker) == raft.tracker.tracker_canonical(joint.tracker)
+    }
+}
+
+test "describe uses upstream type names and node ids" {
+    let changes: Vec<raft.raftpb.ConfChangeSingle> = [
+        voter(1),
+        learner(2),
+        removed(3),
+        change(.ConfChangeUpdateNode, 4),
+        change(.Unknown { value: 99 }, 5),
+        raft.raftpb.ConfChangeSingle {},
+    ]
+    assert describe(changes) == "ConfChangeAddNode(1) ConfChangeAddLearnerNode(2) ConfChangeRemoveNode(3) ConfChangeUpdateNode(4) 99(5) ConfChangeAddNode(0)"
+}

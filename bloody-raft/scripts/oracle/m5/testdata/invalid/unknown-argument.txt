@@ -1,0 +1,7 @@
+simple
+v1
+----
+
+enter-joint autoleavee=true
+v2
+----

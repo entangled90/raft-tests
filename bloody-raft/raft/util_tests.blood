@@ -1,0 +1,64 @@
+namespace raft
+
+test "M6 core describe entry uses default and custom formatters" {
+    let entry = raft.raftpb.Entry {
+        term: .Some(1), index: .Some(2), entry_type: .Some(.EntryNormal),
+        data: .Some(std.bytes.of_str("hello\u{0}world")),
+    }
+    assert describe_entry(entry) == "1/2 EntryNormal \"hello\\x00world\""
+    let formatted = describe_entry_with(entry, |data: Vec<u8>| -> str {
+        std.text.upper(std.text.from_utf8_lossy(data))
+    })
+    assert formatted == "1/2 EntryNormal HELLO\u{0}WORLD"
+}
+
+test "M6 core local message classification" {
+    let cases: Vec<(raft.raftpb.MessageType, bool)> = [
+        (.MsgHup, true), (.MsgBeat, true), (.MsgUnreachable, true), (.MsgSnapStatus, true),
+        (.MsgCheckQuorum, true), (.MsgTransferLeader, false), (.MsgProp, false), (.MsgApp, false),
+        (.MsgAppResp, false), (.MsgVote, false), (.MsgVoteResp, false), (.MsgSnap, false),
+        (.MsgHeartbeat, false), (.MsgHeartbeatResp, false), (.MsgTimeoutNow, false),
+        (.MsgReadIndex, false), (.MsgReadIndexResp, false), (.MsgPreVote, false), (.MsgPreVoteResp, false),
+        (.MsgStorageAppend, true), (.MsgStorageAppendResp, true), (.MsgStorageApply, true), (.MsgStorageApplyResp, true),
+    ]
+    for case in cases {
+        assert is_local_msg(case.0) == case.1
+    }
+}
+
+test "M6 core response message classification" {
+    let cases: Vec<(raft.raftpb.MessageType, bool)> = [
+        (.MsgHup, false), (.MsgBeat, false), (.MsgUnreachable, true), (.MsgSnapStatus, false),
+        (.MsgCheckQuorum, false), (.MsgTransferLeader, false), (.MsgProp, false), (.MsgApp, false),
+        (.MsgAppResp, true), (.MsgVote, false), (.MsgVoteResp, true), (.MsgSnap, false),
+        (.MsgHeartbeat, false), (.MsgHeartbeatResp, true), (.MsgTimeoutNow, false),
+        (.MsgReadIndex, false), (.MsgReadIndexResp, true), (.MsgPreVote, false), (.MsgPreVoteResp, true),
+        (.MsgStorageAppend, false), (.MsgStorageAppendResp, true), (.MsgStorageApply, false), (.MsgStorageApplyResp, true),
+    ]
+    for case in cases {
+        assert is_response_msg(case.0) == case.1
+    }
+}
+
+test "M6 core soft state equality" {
+    let cases: Vec<(SoftState, bool)> = [
+        (SoftState {}, true),
+        (SoftState { lead: 1 }, false),
+        (SoftState { raft_state: .StateLeader }, false),
+    ]
+    for case in cases {
+        assert soft_state_equal(case.0, SoftState {}) == case.1
+    }
+}
+
+test "M6 core hard state equality treats nil as empty" {
+    let cases: Vec<(Option<raft.raftpb.HardState>, bool)> = [
+        (.None, true),
+        (.Some(raft.raftpb.HardState { vote: .Some(1) }), false),
+        (.Some(raft.raftpb.HardState { commit: .Some(1) }), false),
+        (.Some(raft.raftpb.HardState { term: .Some(1) }), false),
+    ]
+    for case in cases {
+        assert is_hard_state_equal(case.0.clone(), .None) == case.1
+    }
+}

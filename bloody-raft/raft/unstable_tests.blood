@@ -1,0 +1,169 @@
+namespace raft
+
+priv fn make_unstable(entries: Vec<raft.raftpb.Entry>, offset: u64, offset_in_progress: u64, snapshot: Option<raft.raftpb.Snapshot>, snapshot_in_progress: bool) -> Unstable {
+    Unstable { entries: entries.clone(), offset, offset_in_progress, snapshot: snapshot.clone(), snapshot_in_progress }
+}
+
+priv fn assert_unstable_first(entries: Vec<raft.raftpb.Entry>, offset: u64, snapshot: Option<raft.raftpb.Snapshot>, expected: Option<u64>) {
+    let unstable = make_unstable(entries, offset, offset, snapshot, false)
+    assert unstable.maybe_first_index() == expected
+}
+
+priv fn assert_unstable_last(entries: Vec<raft.raftpb.Entry>, offset: u64, snapshot: Option<raft.raftpb.Snapshot>, expected: Option<u64>) {
+    let unstable = make_unstable(entries, offset, offset, snapshot, false)
+    assert unstable.maybe_last_index() == expected
+}
+
+priv fn assert_unstable_term(entries: Vec<raft.raftpb.Entry>, offset: u64, snapshot: Option<raft.raftpb.Snapshot>, index: u64, expected: Option<u64>) {
+    let unstable = make_unstable(entries, offset, offset, snapshot, false)
+    assert unstable.maybe_term(index) == expected
+}
+
+test "unstable maybe first index matches every upstream snapshot case" {
+    assert_unstable_first(test_entries(5, [1]), 5, .None, .None)
+    assert_unstable_first([], 0, .None, .None)
+    assert_unstable_first(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), .Some(5))
+    assert_unstable_first([], 5, .Some(test_snapshot(4, 1)), .Some(5))
+}
+
+test "unstable maybe last index prefers entries over snapshot" {
+    assert_unstable_last(test_entries(5, [1]), 5, .None, .Some(5))
+    assert_unstable_last(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), .Some(5))
+    assert_unstable_last([], 5, .Some(test_snapshot(4, 1)), .Some(4))
+    assert_unstable_last([], 0, .None, .None)
+}
+
+test "unstable maybe term matches every upstream entry snapshot and gap case" {
+    assert_unstable_term(test_entries(5, [1]), 5, .None, 5, .Some(1))
+    assert_unstable_term(test_entries(5, [1]), 5, .None, 6, .None)
+    assert_unstable_term(test_entries(5, [1]), 5, .None, 4, .None)
+    assert_unstable_term(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), 5, .Some(1))
+    assert_unstable_term(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), 6, .None)
+    assert_unstable_term(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), 4, .Some(1))
+    assert_unstable_term(test_entries(5, [1]), 5, .Some(test_snapshot(4, 1)), 3, .None)
+    assert_unstable_term([], 5, .Some(test_snapshot(4, 1)), 5, .None)
+    assert_unstable_term([], 5, .Some(test_snapshot(4, 1)), 4, .Some(1))
+    assert_unstable_term([], 0, .None, 5, .None)
+}
+
+test "unstable restore replaces entries snapshot and progress markers" {
+    let unstable = make_unstable(test_entries(5, [1]), 5, 6, .Some(test_snapshot(4, 1)), true)
+    let snapshot = test_snapshot(6, 2)
+    unstable.restore(snapshot)
+    assert unstable.offset == 7
+    assert unstable.offset_in_progress == 7
+    assert unstable.entries.is_empty()
+    assert unstable.snapshot == .Some(snapshot)
+    assert !unstable.snapshot_in_progress
+}
+
+test "unstable next entries excludes every in-progress prefix" {
+    let cases: Vec<(u64, Vec<raft.raftpb.Entry>)> = [
+        (5, test_entries(5, [1, 1])),
+        (6, test_entries(6, [1])),
+        (7, []),
+    ]
+    for case in cases {
+        let unstable = make_unstable(test_entries(5, [1, 1]), 5, case.0, .None, false)
+        assert_test_entries(unstable.next_entries()?, case.1)
+    }
+}
+
+test "unstable next snapshot clones only snapshots not in progress" {
+    let snapshot = test_snapshot(4, 1)
+    assert make_unstable([], 0, 0, .None, false).next_snapshot() is .None
+    assert make_unstable([], 0, 0, .Some(snapshot.clone()), false).next_snapshot() == .Some(snapshot.clone())
+    assert make_unstable([], 0, 0, .Some(snapshot), true).next_snapshot() is .None
+}
+
+priv fn assert_accept_in_progress(entries: Vec<raft.raftpb.Entry>, snapshot: Option<raft.raftpb.Snapshot>, offset_in_progress: u64, snapshot_in_progress: bool, expected_offset: u64, expected_snapshot: bool) {
+    let unstable = make_unstable(entries, 5, offset_in_progress, snapshot, snapshot_in_progress)
+    unstable.accept_in_progress()
+    assert unstable.offset_in_progress == expected_offset
+    assert unstable.snapshot_in_progress == expected_snapshot
+}
+
+test "unstable accept in progress matches every upstream entries and snapshot combination" {
+    assert_accept_in_progress([], .None, 5, false, 5, false)
+    assert_accept_in_progress(test_entries(5, [1]), .None, 5, false, 6, false)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .None, 5, false, 7, false)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .None, 6, false, 7, false)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .None, 7, false, 7, false)
+    assert_accept_in_progress([], .Some(test_snapshot(4, 1)), 5, false, 5, true)
+    assert_accept_in_progress(test_entries(5, [1]), .Some(test_snapshot(4, 1)), 5, false, 6, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 5, false, 7, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 6, false, 7, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 7, false, 7, true)
+    assert_accept_in_progress([], .Some(test_snapshot(4, 1)), 5, true, 5, true)
+    assert_accept_in_progress(test_entries(5, [1]), .Some(test_snapshot(4, 1)), 5, true, 6, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 5, true, 7, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 6, true, 7, true)
+    assert_accept_in_progress(test_entries(5, [1, 1]), .Some(test_snapshot(4, 1)), 7, true, 7, true)
+}
+
+priv fn assert_stable_to(entries: Vec<raft.raftpb.Entry>, offset: u64, offset_in_progress: u64, snapshot: Option<raft.raftpb.Snapshot>, id: EntryId, expected_offset: u64, expected_in_progress: u64, expected_len: u64) {
+    let unstable = make_unstable(entries, offset, offset_in_progress, snapshot, false)
+    unstable.stable_to(id)
+    assert unstable.offset == expected_offset
+    assert unstable.offset_in_progress == expected_in_progress
+    assert unstable.entries.len() == expected_len
+}
+
+test "unstable stable to matches every upstream missing mismatch and snapshot case" {
+    assert_stable_to([], 0, 0, .None, EntryId { index: 5, term: 1 }, 0, 0, 0)
+    assert_stable_to(test_entries(5, [1]), 5, 6, .None, EntryId { index: 5, term: 1 }, 6, 6, 0)
+    assert_stable_to(test_entries(5, [1, 1]), 5, 6, .None, EntryId { index: 5, term: 1 }, 6, 6, 1)
+    assert_stable_to(test_entries(5, [1, 1]), 5, 7, .None, EntryId { index: 5, term: 1 }, 6, 7, 1)
+    assert_stable_to(test_entries(6, [2]), 6, 7, .None, EntryId { index: 6, term: 1 }, 6, 7, 1)
+    assert_stable_to(test_entries(5, [1]), 5, 6, .None, EntryId { index: 4, term: 1 }, 5, 6, 1)
+    assert_stable_to(test_entries(5, [1]), 5, 6, .None, EntryId { index: 4, term: 2 }, 5, 6, 1)
+    assert_stable_to(test_entries(5, [1]), 5, 6, .Some(test_snapshot(4, 1)), EntryId { index: 5, term: 1 }, 6, 6, 0)
+    assert_stable_to(test_entries(5, [1, 1]), 5, 6, .Some(test_snapshot(4, 1)), EntryId { index: 5, term: 1 }, 6, 6, 1)
+    assert_stable_to(test_entries(5, [1, 1]), 5, 7, .Some(test_snapshot(4, 1)), EntryId { index: 5, term: 1 }, 6, 7, 1)
+    assert_stable_to(test_entries(6, [2]), 6, 7, .Some(test_snapshot(5, 1)), EntryId { index: 6, term: 1 }, 6, 7, 1)
+    assert_stable_to(test_entries(5, [1]), 5, 6, .Some(test_snapshot(4, 1)), EntryId { index: 4, term: 1 }, 5, 6, 1)
+    assert_stable_to(test_entries(5, [2]), 5, 6, .Some(test_snapshot(4, 2)), EntryId { index: 4, term: 1 }, 5, 6, 1)
+}
+
+priv fn assert_truncate_append(entries: Vec<raft.raftpb.Entry>, offset: u64, offset_in_progress: u64, appended: Vec<raft.raftpb.Entry>, expected_offset: u64, expected_in_progress: u64, expected: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+    let unstable = make_unstable(entries, offset, offset_in_progress, .None, false)
+    unstable.truncate_and_append(appended)?
+    assert unstable.offset == expected_offset
+    assert unstable.offset_in_progress == expected_in_progress
+    assert_test_entries(unstable.entries, expected)
+}
+
+test "unstable truncate and append matches every upstream replacement case" {
+    assert_truncate_append(test_entries(5, [1]), 5, 5, test_entries(6, [1, 1]), 5, 5, test_entries(5, [1, 1, 1]))?
+    assert_truncate_append(test_entries(5, [1]), 5, 6, test_entries(6, [1, 1]), 5, 6, test_entries(5, [1, 1, 1]))?
+    assert_truncate_append(test_entries(5, [1]), 5, 5, test_entries(5, [2, 2]), 5, 5, test_entries(5, [2, 2]))?
+    assert_truncate_append(test_entries(5, [1]), 5, 5, test_entries(4, [2, 2, 2]), 4, 4, test_entries(4, [2, 2, 2]))?
+    assert_truncate_append(test_entries(5, [1]), 5, 6, test_entries(5, [2, 2]), 5, 5, test_entries(5, [2, 2]))?
+    assert_truncate_append(test_entries(5, [1, 1, 1]), 5, 5, test_entries(6, [2]), 5, 5, test_entries(5, [1, 2]))?
+    assert_truncate_append(test_entries(5, [1, 1, 1]), 5, 5, test_entries(7, [2, 2]), 5, 5, test_entries(5, [1, 1, 2, 2]))?
+    assert_truncate_append(test_entries(5, [1, 1, 1]), 5, 6, test_entries(6, [2]), 5, 6, test_entries(5, [1, 2]))?
+    assert_truncate_append(test_entries(5, [1, 1, 1]), 5, 7, test_entries(6, [2]), 5, 6, test_entries(5, [1, 2]))?
+}
+
+test "unstable slice and stable snapshot preserve boundaries and typed failures" {
+    let unstable = make_unstable(test_entries(5, [1, 2, 3]), 5, 5, .Some(test_snapshot(4, 1)), false)
+    assert_test_entries(unstable.slice(5, 7)?, test_entries(5, [1, 2]))
+    let inverted: Option<LogError> = try {
+        unstable.slice(7, 6)?
+        .None
+    } catch { error => .Some(error) }
+    assert inverted == .Some(.InvalidSlice { lo: 7, hi: 6 })
+    let outside: Option<LogError> = try {
+        unstable.slice(4, 7)?
+        .None
+    } catch { error => .Some(error) }
+    assert outside == .Some(.SliceOutOfBounds { lo: 4, hi: 7, first: 5, last: 8 })
+    unstable.stable_snap_to(4)
+    assert unstable.snapshot is .None
+    assert !unstable.snapshot_in_progress
+    let empty: Option<LogError> = try {
+        unstable.truncate_and_append([])?
+        .None
+    } catch { error => .Some(error) }
+    assert empty == .Some(.EmptyAppend)
+}

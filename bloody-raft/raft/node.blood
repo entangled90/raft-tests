@@ -1,0 +1,1332 @@
+namespace raft
+
+// Asynchronous Node driver over RawNode — a Blood port of the pinned etcd/raft
+// v3.7.0 `node.go` (commit b867cf13f6bc0dae21204302df97bc2355c3af55) and
+// `bootstrap.go`. See plans/node-api.md for the mapping decisions, the actor
+// run-loop architecture over std.sync.wait_any, and the intentional
+// divergences (task spawning, ack-emulated unbuffered channels, Ready
+// request/reply, persist command, dropped logger warnings).
+
+@derive(Copy, Eq)
+pub enum NodeError {
+    Stopped
+    Cancelled
+    NoPeers
+}
+
+impl std.Show for NodeError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Stopped => out.push("raft: stopped")
+            .Cancelled => out.push("context canceled")
+            .NoPeers => out.push("no peers given; use RestartNode instead")
+        }
+    }
+}
+
+pub struct Peer {
+    pub id: u64 = 0
+    pub context: Vec<u8> = []
+}
+
+// Write-side storage operations the Node persist command needs. The read-only
+// Storage trait cannot express persistence; Go applications hold a shared
+// storage pointer, while Blood Raft<S> owns its storage value, so the run loop
+// applies persistence on the application's behalf (plans/node-api.md).
+pub trait StorageWrite {
+    fn append_entries(mut storage: Self, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError }
+    fn write_hard_state(mut storage: Self, move state: raft.raftpb.HardState) -> ()
+    fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError }
+}
+
+impl StorageWrite for MemoryStorage {
+    fn append_entries(mut storage: Self, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+        MemoryStorage.append(mut storage, entries)?
+    }
+
+    fn write_hard_state(mut storage: Self, move state: raft.raftpb.HardState) -> () {
+        MemoryStorage.set_hard_state(mut storage, .Some(state))
+    }
+
+    fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+        MemoryStorage.apply_snapshot(mut storage, snapshot)?
+    }
+}
+
+// Step failures transported back to a waiting Propose caller. Blood catch arms
+// bind error fields per variant, so the run loop reconstructs the typed error
+// through node_step_result below.
+pub enum NodeStepError {
+    Log { error: LogError }
+    Raft { error: RaftError }
+    Tracker { error: raft.tracker.TrackerError }
+}
+
+pub enum NodeStepResult {
+    Ok
+    Failed { error: NodeStepError }
+}
+
+@derive(Copy)
+pub struct NodeDebugInfo {
+    pub election_elapsed: u64 = 0
+    pub heartbeat_elapsed: u64 = 0
+    pub lead: u64 = 0
+    pub term: u64 = 0
+    pub state: StateType = .StateFollower
+    pub applied: u64 = 0
+}
+
+// Command payloads. Channels are unbounded (Blood has no rendezvous channel),
+// so every command that Go would send on an unbuffered channel carries an ack
+// or reply Sink; the sender blocks until the run loop acknowledges receipt,
+// which reproduces Go's unbuffered send completion exactly.
+pub struct PropCmd {
+    pub message: raft.raftpb.Message = raft.raftpb.Message {}
+    pub ack: Option<std.sync.Sink<()>> = .None
+    pub result: Option<std.sync.Sink<NodeStepResult>> = .None
+}
+
+pub struct RecvCmd {
+    pub message: raft.raftpb.Message = raft.raftpb.Message {}
+    pub ack: std.sync.Sink<()>
+}
+
+pub struct ConfCmd {
+    pub change: raft.raftpb.ConfChangeV2 = raft.raftpb.ConfChangeV2 {}
+}
+
+pub struct ReadyCmd {
+    pub reply: std.sync.Sink<Ready>
+}
+
+pub struct AdvanceCmd {
+    pub ack: std.sync.Sink<()>
+}
+
+pub struct StatusCmd {
+    pub reply: std.sync.Sink<Status>
+}
+
+pub struct DebugCmd {
+    pub reply: std.sync.Sink<NodeDebugInfo>
+}
+
+pub struct PersistCmd {
+    pub hard_state: Option<raft.raftpb.HardState> = .None
+    pub entries: Vec<raft.raftpb.Entry> = []
+    pub snapshot: Option<raft.raftpb.Snapshot> = .None
+    pub ack: std.sync.Sink<Option<LogError>>
+}
+
+priv fn consume_prop_cmd(move cmd: PropCmd) -> () {
+    match move cmd.ack {
+        .Some(sink) => std.sync.Sink.release(move sink)
+        .None => {},
+    }
+    match move cmd.result {
+        .Some(sink) => std.sync.Sink.release(move sink)
+        .None => {},
+    }
+}
+
+priv fn consume_recv_cmd(move cmd: RecvCmd) -> () {
+    std.sync.Sink.release(move cmd.ack)
+}
+
+priv fn consume_ready_cmd(move cmd: ReadyCmd) -> () {
+    std.sync.Sink.release(move cmd.reply)
+}
+
+priv fn consume_advance_cmd(move cmd: AdvanceCmd) -> () {
+    std.sync.Sink.release(move cmd.ack)
+}
+
+priv fn consume_status_cmd(move cmd: StatusCmd) -> () {
+    std.sync.Sink.release(move cmd.reply)
+}
+
+priv fn consume_debug_cmd(move cmd: DebugCmd) -> () {
+    std.sync.Sink.release(move cmd.reply)
+}
+
+priv fn consume_persist_cmd(move cmd: PersistCmd) -> () {
+    std.sync.Sink.release(move cmd.ack)
+}
+
+// Unified command envelope for the run loop. Go's run select waits on ten
+// channels; Blood's VM engine crashes when a fiber parked in
+// std.sync.wait_any shares the scheduler with timer waits ("rt_alloc offset
+// 128 outside allocation"), so every command travels through one unbounded
+// channel and the loop blocks in a plain recv (plans/node-api.md).
+priv enum NodeCmd {
+    Stop
+    Recv { cmd: RecvCmd }
+    Prop { cmd: PropCmd }
+    Conf { cmd: ConfCmd }
+    Tick
+    Advance { cmd: AdvanceCmd }
+    Status { cmd: StatusCmd }
+    Persist { cmd: PersistCmd }
+    Debug { cmd: DebugCmd }
+    ReadyReq { cmd: ReadyCmd }
+}
+
+priv fn consume_node_cmd(move cmd: NodeCmd) -> () {
+    match move cmd {
+        .Stop => {},
+        .Recv { cmd: c } => consume_recv_cmd(move c),
+        .Prop { cmd: c } => consume_prop_cmd(move c),
+        .Conf { cmd: _c } => {},
+        .Tick => {},
+        .Advance { cmd: c } => consume_advance_cmd(move c),
+        .Status { cmd: c } => consume_status_cmd(move c),
+        .Persist { cmd: c } => consume_persist_cmd(move c),
+        .Debug { cmd: c } => consume_debug_cmd(move c),
+        .ReadyReq { cmd: c } => consume_ready_cmd(move c),
+    }
+}
+
+// Processes one proposal exactly like Go's propc arm: the wait=false ack
+// completes at receive (before the step), From is set to the node's own id,
+// the step runs, and the wait=true result is delivered afterwards.
+priv fn node_process_prop<S: Storage>(mut raw: RawNode<S>, move cmd: PropCmd) -> () {
+    match move cmd {
+        PropCmd { message, ack, result } => {
+            match move ack {
+                .Some(ack_sink) => {
+                    let ack_send = ack_sink.try_send(())
+                    let _ = ack_send
+                    std.sync.Sink.release(move ack_sink)
+                }
+                .None => {},
+            }
+            let id = raw.raft.id
+            message.from_id = .Some(id)
+            let outcome = node_step_result(mut raw, message)
+            match move result {
+                .Some(result_sink) => {
+                    let result_send = result_sink.try_send(outcome)
+                    let _ = result_send
+                    std.sync.Sink.release(move result_sink)
+                }
+                .None => {},
+            }
+        }
+    }
+}
+
+// Steps a message and captures the outcome as a transportable NodeStepResult,
+// reconstructing the typed error per variant (Blood catch arms bind error
+// fields, not whole multi-type failure values).
+priv fn node_step_result<S: Storage>(mut raw: RawNode<S>, move message: raft.raftpb.Message) -> NodeStepResult {
+    try {
+        raw.raft.step(.Some(message))?
+        NodeStepResult.Ok
+    } catch {
+        LogError.Compacted => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.Compacted } }
+        LogError.Unavailable => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.Unavailable } }
+        LogError.SnapOutOfDate => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.SnapOutOfDate } }
+        LogError.SnapshotTemporarilyUnavailable => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.SnapshotTemporarilyUnavailable } }
+        LogError.EntriesOutOfBounds { hi, last } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.EntriesOutOfBounds { hi, last } } }
+        LogError.SnapshotOutOfBounds { index, last } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.SnapshotOutOfBounds { index, last } } }
+        LogError.CompactOutOfBounds { index, last } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.CompactOutOfBounds { index, last } } }
+        LogError.MissingEntry { last, append_at } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.MissingEntry { last, append_at } } }
+        LogError.EmptyAppend => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.EmptyAppend } }
+        LogError.InvalidSlice { lo, hi } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.InvalidSlice { lo, hi } } }
+        LogError.SliceOutOfBounds { lo, hi, first, last } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.SliceOutOfBounds { lo, hi, first, last } } }
+        LogError.ConflictWithCommitted { index, committed } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.ConflictWithCommitted { index, committed } } }
+        LogError.AppendBeforeCommitted { after, committed } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.AppendBeforeCommitted { after, committed } } }
+        LogError.CommitOutOfBounds { target, last } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.CommitOutOfBounds { target, last } } }
+        LogError.AppliedOutOfBounds { index, previous, committed } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.AppliedOutOfBounds { index, previous, committed } } }
+        LogError.ApplyingOutOfBounds { index, previous, committed } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.ApplyingOutOfBounds { index, previous, committed } } }
+        LogError.ApplyingSizeNotPositive { maximum, current, remaining } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.ApplyingSizeNotPositive { maximum, current, remaining } } }
+        LogError.EmptyScan { lo, hi } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.EmptyScan { lo, hi } } }
+        LogError.UnexpectedStorage => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.UnexpectedStorage } }
+        RaftError.Message { message: msg } => NodeStepResult.Failed { error: NodeStepError.Raft { error: RaftError.Message { message: msg } } }
+        RaftError.ProposalDropped => NodeStepResult.Failed { error: NodeStepError.Raft { error: RaftError.ProposalDropped } }
+        raft.tracker.TrackerError.InflightsFull => NodeStepResult.Failed { error: NodeStepError.Tracker { error: raft.tracker.TrackerError.InflightsFull } }
+        raft.tracker.TrackerError.UnhandledState { state } => NodeStepResult.Failed { error: NodeStepError.Tracker { error: raft.tracker.TrackerError.UnhandledState { state } } }
+        raft.tracker.TrackerError.UnexpectedState => NodeStepResult.Failed { error: NodeStepError.Tracker { error: raft.tracker.TrackerError.UnexpectedState } }
+        raft.tracker.TrackerError.InvalidStateType { value } => NodeStepResult.Failed { error: NodeStepError.Tracker { error: raft.tracker.TrackerError.InvalidStateType { value } } }
+    }
+}
+
+// A channel plus keepalive handles on both sides: a Blood channel closes when
+// its last Sink or last Receiver is released, so long-lived node channels hold
+// one permanent handle per side until Node.close.
+priv struct NodeChan<T: std.Portable> {
+    priv ch: std.sync.Channel<T>
+    priv keep_sink: std.sync.Sink<T>
+    priv keep_recv: std.sync.Receiver<T>
+}
+
+priv fn NodeChan.new<T: ?Discard + std.Portable>(cap: u64) -> NodeChan<T> {
+    let ch = std.sync.Channel.new<T>(cap)
+    let keep_sink = ch.sink()
+    let keep_recv = ch.with_receiver { r => r.share() }
+    NodeChan { ch, keep_sink, keep_recv }
+}
+
+priv fn NodeChan.new_unbounded<T: ?Discard + std.Portable>() -> NodeChan<T> {
+    let ch = std.sync.Channel.unbounded<T>()
+    let keep_sink = ch.sink()
+    let keep_recv = ch.with_receiver { r => r.share() }
+    NodeChan { ch, keep_sink, keep_recv }
+}
+
+priv fn NodeChan.close<T: ?Discard + std.Portable>(move pair: NodeChan<T>, consume: (move T) -> () from { consume }) -> () {
+    std.sync.Channel.close_drain(move pair.ch, consume)
+    std.sync.Sink.release(move pair.keep_sink)
+    std.sync.Receiver.release(move pair.keep_recv)
+}
+
+pub struct Node<S: Storage + StorageWrite + std.Portable> {
+    priv raw_slot: NodeChan<RawNode<S>>
+    priv cmdc: NodeChan<NodeCmd>
+    priv confstatec: NodeChan<raft.raftpb.ConfState>
+    priv done: NodeChan<()>
+}
+
+priv fn Node.new_raw<S: Storage + StorageWrite + std.Portable>(move raw: RawNode<S>) -> Node<S> {
+    let raw_slot = NodeChan.new<RawNode<S>>(1)
+    let placed = raw_slot.ch.try_send(move raw)
+    match move placed {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            let _ = item
+        }
+        .Err(.Full { item }) => {
+            let _ = item
+        }
+    }
+    Node {
+        raw_slot,
+        cmdc: NodeChan.new_unbounded<NodeCmd>(),
+        confstatec: NodeChan.new_unbounded<raft.raftpb.ConfState>(),
+        done: NodeChan.new_unbounded<()>(),
+    }
+}
+
+// Consumes the node after its run loop has exited: drains every channel
+// (consuming any queued commands and their reply handles) and releases the
+// RawNode. Go nodes are garbage collected; Blood linear handles need this
+// explicit teardown.
+pub fn Node.close<S: Storage + StorageWrite + std.Portable>(move node: Node<S>) -> () {
+    NodeChan.close(move node.cmdc, |move cmd| consume_node_cmd(move cmd))
+    NodeChan.close(move node.confstatec, |move _state| ())
+    NodeChan.close(move node.done, |move _item| ())
+    NodeChan.close(move node.raw_slot, |move _raw| ())
+}
+
+// Bootstrap initializes the RawNode for first use by appending configuration
+// changes for the supplied peers — a port of the pinned bootstrap.go, which
+// the Blood port did not yet have.
+pub fn RawNode.bootstrap<S: Storage>(mut raw: RawNode<S>, peers: Vec<Peer>) -> () needs { } fails { LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError } {
+    if peers.is_empty() {
+        fail RaftError.Message { message: "must provide at least one peer to Bootstrap" }
+    }
+    let last_index = Storage.last_index(raw.raft.raft_log.storage)?
+    if last_index != 0 {
+        fail RaftError.Message { message: "can't bootstrap a nonempty Storage" }
+    }
+    // Start with an empty HardState (thus the first Ready will emit a HardState
+    // update for the app to persist).
+    raw.prev_hard_st = raft.raftpb.HardState {}
+    raw.raft.become_follower(1, NONE)?
+    let count = peers.len()
+    let entries: Vec<raft.raftpb.Entry> = []
+    for i in 0..count {
+        let peer = peers[i]
+        let context: Option<Vec<u8>> = if peer.context.is_empty() { .None } else { .Some(peer.context.clone()) }
+        let change = raft.raftpb.ConfChange {
+            change_type: .Some(.ConfChangeAddNode),
+            node_id: .Some(peer.id),
+            context,
+        }
+        let data = raft.raftpb.ConfChange.encode(change)
+        entries.push(raft.raftpb.Entry {
+            entry_type: .Some(.EntryConfChange),
+            term: .Some(1),
+            index: .Some(i + 1),
+            data: .Some(data),
+        })
+    }
+    let _ = raw.raft.raft_log.append(entries)?
+    // Apply them so the application can call Campaign immediately after
+    // start_node. raftLog.applied is deliberately not set so the application
+    // observes all conf changes via Ready committed entries.
+    raw.raft.raft_log.committed = count
+    for i in 0..count {
+        let peer = peers[i]
+        let change = raft.raftpb.ConfChange {
+            change_type: .Some(.ConfChangeAddNode),
+            node_id: .Some(peer.id),
+        }
+        let _ = raw.raft.apply_conf_change(raft.raftpb.conf_change_v1_as_v2(change))?
+    }
+}
+
+// start_node maps Go's StartNode: it bootstraps the initial membership.
+// Unlike Go, it does not spawn the run goroutine — Blood tasks are lexically
+// scoped, so the caller spawns `fork { node.run() }` in their scope (see
+// plans/node-api.md). Bootstrap errors are ignored like Go does after logging
+// a warning; Blood Config has no logger, so the warning is dropped.
+pub fn start_node<S: Storage + StorageWrite + std.Portable>(move config: Config<S>, peers: Vec<Peer>) -> Node<S> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, NodeError } {
+    if peers.is_empty() {
+        fail NodeError.NoPeers
+    }
+    let raw = RawNode.new(move config)?
+    // Bootstrap errors are ignored like Go does after logging a warning;
+    // Blood Config has no logger, so the warning is dropped and the ??
+    // default makes the ignore explicit (plans/node-api.md).
+    let _ = raw.bootstrap(peers) ?? {}
+    Node.new_raw(move raw)
+}
+
+// restart_node maps Go's RestartNode: membership is restored from Storage.
+pub fn restart_node<S: Storage + StorageWrite + std.Portable>(move config: Config<S>) -> Node<S> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let raw = RawNode.new(move config)?
+    Node.new_raw(move raw)
+}
+
+@derive(Copy)
+priv enum AckOutcome {
+    Acked
+    Stopped
+    Cancelled
+}
+
+// Blocks until the run loop acknowledges receipt of a command, the node stops,
+// or the cancel token fires — Go's `select { case ch <- cmd: ...; case <-n.done: ...; case <-ctx.Done(): ... }`.
+priv fn wait_ack(ack_rx: std.sync.Receiver<()>, done_rx: std.sync.Receiver<()>) -> () needs { std.tasks.Tasks } fails { NodeError } {
+    let outcome = race {
+        {
+            let _ = ack_rx.recv() ?? {}
+            AckOutcome.Acked
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            AckOutcome.Stopped
+        },
+    }
+    match outcome {
+        .Acked => {},
+        .Stopped => fail NodeError.Stopped,
+        .Cancelled => fail NodeError.Cancelled,
+    }
+}
+
+priv fn wait_ack_cancel(ack_rx: std.sync.Receiver<()>, done_rx: std.sync.Receiver<()>, token: std.tasks.CancelToken) -> () needs { std.tasks.Tasks } fails { NodeError } {
+    let outcome = race {
+        {
+            let _ = ack_rx.recv() ?? {}
+            AckOutcome.Acked
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            AckOutcome.Stopped
+        },
+        {
+            token.wait()
+            AckOutcome.Cancelled
+        },
+    }
+    match outcome {
+        .Acked => {},
+        .Stopped => fail NodeError.Stopped,
+        .Cancelled => fail NodeError.Cancelled,
+    }
+}
+
+priv fn wait_ack_opt(ack_rx: std.sync.Receiver<()>, done_rx: std.sync.Receiver<()>, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError } {
+    match cancel {
+        .Some(token) => wait_ack_cancel(ack_rx, done_rx, token)?,
+        .None => wait_ack(ack_rx, done_rx)?,
+    }
+}
+
+priv enum StepWait {
+    Result { result: NodeStepResult }
+    Stopped
+    Cancelled
+}
+
+// Waits for a proposal result, mapping the transported step failure back to
+// its typed Blood error family.
+priv fn wait_result(result_rx: std.sync.Receiver<NodeStepResult>, done_rx: std.sync.Receiver<()>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let outcome = race {
+        {
+            let wait: StepWait = try {
+                let value = result_rx.recv()?
+                StepWait.Result { result: value }
+            } catch {
+                std.sync.ChannelClosed { .. } => StepWait.Stopped
+            }
+            wait
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            StepWait.Stopped
+        },
+    }
+    match move outcome {
+        .Result { result } => match move result {
+            .Ok => {},
+            .Failed { error } => match move error {
+                .Log { error: e } => fail e,
+                .Raft { error: e } => fail e,
+                .Tracker { error: e } => fail e,
+            },
+        },
+        .Stopped => fail NodeError.Stopped,
+        .Cancelled => fail NodeError.Cancelled,
+    }
+}
+
+priv fn wait_result_cancel(result_rx: std.sync.Receiver<NodeStepResult>, done_rx: std.sync.Receiver<()>, token: std.tasks.CancelToken) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let outcome = race {
+        {
+            let wait: StepWait = try {
+                let value = result_rx.recv()?
+                StepWait.Result { result: value }
+            } catch {
+                std.sync.ChannelClosed { .. } => StepWait.Stopped
+            }
+            wait
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            StepWait.Stopped
+        },
+        {
+            token.wait()
+            StepWait.Cancelled
+        },
+    }
+    match move outcome {
+        .Result { result } => match move result {
+            .Ok => {},
+            .Failed { error } => match move error {
+                .Log { error: e } => fail e,
+                .Raft { error: e } => fail e,
+                .Tracker { error: e } => fail e,
+            },
+        },
+        .Stopped => fail NodeError.Stopped,
+        .Cancelled => fail NodeError.Cancelled,
+    }
+}
+
+// Sends a message through the receive path (Go's recvc) and blocks until the
+// run loop acknowledges receipt.
+priv fn Node.send_receive<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move message: raft.raftpb.Message, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError } {
+    let ack = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ack)
+    let ack_tx = ack.sink()
+    let ack_rx = ack.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move ack_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Recv { cmd: RecvCmd { message, ack: ack_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+    }
+    wait_ack_opt(ack_rx, done_rx, cancel)?
+}
+
+// Sends a proposal through the proposal path (Go's propc). wait=false blocks
+// until the run loop receives the proposal (Go's unbuffered send); wait=true
+// additionally blocks until the run loop processed it and returns the step
+// result (Go's stepWait).
+priv fn Node.send_proposal<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move message: raft.raftpb.Message, wait: bool, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    if wait {
+        let result_ch = std.sync.Channel.new<NodeStepResult>(1)
+        defer std.sync.Channel.release(move result_ch)
+        let result_tx = result_ch.sink()
+        let result_rx = result_ch.with_receiver { r => r.share() }
+        defer std.sync.Receiver.release(move result_rx)
+        let send = tx.try_send(NodeCmd.Prop { cmd: PropCmd { message, ack: .None, result: .Some(result_tx) } })
+        match move send {
+            .Ok(()) => {},
+            .Err(.Closed { item }) => {
+                consume_node_cmd(move item)
+                fail NodeError.Stopped
+            }
+            .Err(.Full { item }) => {
+                consume_node_cmd(move item)
+                fail NodeError.Stopped
+            }
+        }
+        match cancel {
+            .Some(token) => wait_result_cancel(result_rx, done_rx, token)?,
+            .None => wait_result(result_rx, done_rx)?,
+        }
+    } else {
+        let ack = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move ack)
+        let ack_tx = ack.sink()
+        let ack_rx = ack.with_receiver { r => r.share() }
+        defer std.sync.Receiver.release(move ack_rx)
+        let send = tx.try_send(NodeCmd.Prop { cmd: PropCmd { message, ack: .Some(ack_tx), result: .None } })
+        match move send {
+            .Ok(()) => {},
+            .Err(.Closed { item }) => {
+                consume_node_cmd(move item)
+                fail NodeError.Stopped
+            }
+            .Err(.Full { item }) => {
+                consume_node_cmd(move item)
+                fail NodeError.Stopped
+            }
+        }
+        wait_ack_opt(ack_rx, done_rx, cancel)?
+    }
+}
+
+// Routing decision for a stepped message — Go's node.Step local-message
+// filter plus the propc/recvc split. Extracted so the TestNodeStep port can
+// assert the routing table for every MessageType (plans/node-api.md).
+@derive(Copy)
+priv enum NodeRoute {
+    Proposal
+    Receive
+    Ignore
+}
+
+priv fn node_route(message_type: raft.raftpb.MessageType, from: u64, public: bool) -> NodeRoute {
+    if public && is_local_msg(message_type) && !is_local_msg_target(from) {
+        NodeRoute.Ignore
+    } else if message_type is .MsgProp {
+        NodeRoute.Proposal
+    } else {
+        NodeRoute.Receive
+    }
+}
+
+// Internal step without the local-message filter (Go's n.step): Campaign,
+// ForgetLeader and ReadIndex use this path.
+priv fn Node.step_internal<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move message: raft.raftpb.Message, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    let from = message.from_id ?? NONE
+    match node_route(message_type, from, false) {
+        .Ignore => return,
+        .Proposal => node.send_proposal(message, false, cancel)?,
+        .Receive => node.send_receive(message, cancel)?,
+    }
+}
+
+pub fn Node.tick<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () {
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let result = tx.try_send(NodeCmd.Tick)
+    // The unified command channel is unbounded, so a tick never drops; Go's
+    // buffered tickc drops after 128 pending ticks and logs a warning through
+    // Config.Logger, which Blood Config does not have (plans/node-api.md).
+    match move result {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => consume_node_cmd(move item),
+        .Err(.Full { item }) => consume_node_cmd(move item),
+    }
+}
+
+pub fn Node.campaign<S: Storage + StorageWrite + std.Portable>(node: Node<S>, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    node.step_internal(raft.raftpb.Message { message_type: .Some(.MsgHup) }, cancel)?
+}
+
+pub fn Node.propose<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move data: Vec<u8>, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message = raft.raftpb.Message {
+        message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(data) }],
+    }
+    node.send_proposal(message, true, cancel)?
+}
+
+pub fn Node.propose_conf_change<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move change: raft.raftpb.ConfChangeI, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message = conf_change_to_msg(.Some(move change))
+    node.step(message, cancel)?
+}
+
+// Public Step with Go's local-message filter: local messages addressed to a
+// non-local target are ignored silently.
+pub fn Node.step<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move message: raft.raftpb.Message, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    let from = message.from_id ?? NONE
+    match node_route(message_type, from, true) {
+        .Ignore => return,
+        .Proposal => node.send_proposal(message, false, cancel)?,
+        .Receive => node.send_receive(message, cancel)?,
+    }
+}
+
+pub fn Node.forget_leader<S: Storage + StorageWrite + std.Portable>(node: Node<S>, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    node.step_internal(raft.raftpb.Message { message_type: .Some(.MsgForgetLeader) }, cancel)?
+}
+
+pub fn Node.read_index<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move request_ctx: Vec<u8>, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message = raft.raftpb.Message {
+        message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(request_ctx) }],
+    }
+    node.step_internal(message, cancel)?
+}
+
+pub fn Node.report_unreachable<S: Storage + StorageWrite + std.Portable>(node: Node<S>, id: u64) -> () needs { std.tasks.Tasks } {
+    // Go reports through recvc and returns silently when the node is done.
+    let _ = node.send_receive(raft.raftpb.Message {
+        message_type: .Some(.MsgUnreachable),
+        from_id: .Some(id),
+    }, .None) ?? {}
+}
+
+pub fn Node.report_snapshot<S: Storage + StorageWrite + std.Portable>(node: Node<S>, id: u64, status: SnapshotStatus) -> () needs { std.tasks.Tasks } {
+    let reject = status is .SnapshotFailure
+    let _ = node.send_receive(raft.raftpb.Message {
+        message_type: .Some(.MsgSnapStatus),
+        from_id: .Some(id),
+        reject: .Some(reject),
+    }, .None) ?? {}
+}
+
+pub fn Node.transfer_leadership<S: Storage + StorageWrite + std.Portable>(node: Node<S>, lead: u64, transferee: u64, cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } {
+    // Go returns silently when the node is done or the context is cancelled.
+    let _ = node.send_receive(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader),
+        from_id: .Some(transferee),
+        to_id: .Some(lead),
+    }, cancel) ?? {}
+}
+
+// Ready blocks until the run loop delivers a Ready, the node stops, or the
+// optional timeout (test helper) expires. Go blocks forever after stop;
+// Blood fails with NodeError.Stopped instead of hanging (plans/node-api.md).
+priv fn Node.ready_wait<S: Storage + StorageWrite + std.Portable>(node: Node<S>, timeout_ns: Option<u64>) -> Ready needs { std.tasks.Tasks } fails { NodeError } {
+    let reply = std.sync.Channel.new<Ready>(1)
+    defer std.sync.Channel.release(move reply)
+    let reply_tx = reply.sink()
+    let reply_rx = reply.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move reply_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.ReadyReq { cmd: ReadyCmd { reply: reply_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+    }
+    let outcome = race {
+        {
+            match timeout_ns {
+                .Some(ns) => reply_rx.recv_timeout(ns),
+                .None => {
+                    let result: std.Result<Ready, std.sync.RecvTimeoutError> = try {
+                        let value = reply_rx.recv()?
+                        std.Result.Ok(value)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => std.Result.Err(std.sync.RecvTimeoutError.Closed)
+                    }
+                    result
+                },
+            }
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            std.Result.Err(std.sync.RecvTimeoutError.Closed)
+        },
+    }
+    match move outcome {
+        .Ok(ready) => ready,
+        .Err(_) => fail NodeError.Stopped,
+    }
+}
+
+pub fn Node.ready<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> Ready needs { std.tasks.Tasks } fails { NodeError } {
+    node.ready_wait(.None)?
+}
+
+// Test helper: like ready but fails with NodeError.Stopped after timeout_ns
+// without a Ready (Go's tests select on a time.After timeout).
+pub fn Node.ready_timeout<S: Storage + StorageWrite + std.Portable>(node: Node<S>, timeout_ns: u64) -> Ready needs { std.tasks.Tasks } fails { NodeError } {
+    node.ready_wait(.Some(timeout_ns))?
+}
+
+pub fn Node.advance<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () needs { std.tasks.Tasks } {
+    let ack = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ack)
+    let ack_tx = ack.sink()
+    let ack_rx = ack.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move ack_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Advance { cmd: AdvanceCmd { ack: ack_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => consume_node_cmd(move item),
+        .Err(.Full { item }) => consume_node_cmd(move item),
+    }
+    // Go's Advance returns silently when the node is done.
+    let _ = wait_ack(ack_rx, done_rx) ?? {}
+}
+
+priv enum ConfWait {
+    State { state: raft.raftpb.ConfState }
+    Stopped
+}
+
+pub fn Node.apply_conf_change<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move change: raft.raftpb.ConfChangeI) -> Option<raft.raftpb.ConfState> needs { std.tasks.Tasks } {
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let cs_rx = node.confstatec.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move cs_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Conf { cmd: ConfCmd { change: raft.raftpb.conf_change_as_v2(move change) } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            return .None
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            return .None
+        }
+    }
+    let outcome = race {
+        {
+            let wait: ConfWait = try {
+                let value = cs_rx.recv()?
+                ConfWait.State { state: value }
+            } catch {
+                std.sync.ChannelClosed { .. } => ConfWait.Stopped
+            }
+            wait
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            ConfWait.Stopped
+        },
+    }
+    match move outcome {
+        .State { state } => .Some(state),
+        .Stopped => .None,
+    }
+}
+
+priv enum StatusWait {
+    Got { status: Status }
+    Stopped
+}
+
+pub fn Node.status<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> Status needs { std.tasks.Tasks } {
+    let reply = std.sync.Channel.new<Status>(1)
+    defer std.sync.Channel.release(move reply)
+    let reply_tx = reply.sink()
+    let reply_rx = reply.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move reply_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Status { cmd: StatusCmd { reply: reply_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            return Status {}
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            return Status {}
+        }
+    }
+    let outcome = race {
+        {
+            let wait: StatusWait = try {
+                let value = reply_rx.recv()?
+                StatusWait.Got { status: value }
+            } catch {
+                std.sync.ChannelClosed { .. } => StatusWait.Stopped
+            }
+            wait
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            StatusWait.Stopped
+        },
+    }
+    match move outcome {
+        .Got { status } => status,
+        .Stopped => Status {},
+    }
+}
+
+// Test-only introspection replacing Go's same-package field access (for
+// example node_test.go's read of r.electionElapsed).
+pub fn Node.debug_info<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> NodeDebugInfo needs { std.tasks.Tasks } {
+    let reply = std.sync.Channel.new<NodeDebugInfo>(1)
+    defer std.sync.Channel.release(move reply)
+    let reply_tx = reply.sink()
+    let reply_rx = reply.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move reply_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Debug { cmd: DebugCmd { reply: reply_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            return NodeDebugInfo {}
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            return NodeDebugInfo {}
+        }
+    }
+    let outcome = race {
+        {
+            let item = try { reply_rx.recv()? } catch { std.sync.ChannelClosed { .. } => NodeDebugInfo {} }
+            item
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            NodeDebugInfo {}
+        },
+    }
+    outcome
+}
+
+@derive(Copy)
+priv enum PersistWait {
+    Done { error: Option<LogError> }
+    Stopped
+}
+
+// persist applies application persistence (HardState, entries, snapshot) to
+// the storage owned by the node — the Blood mapping of Go's shared storage
+// pointer (plans/node-api.md).
+pub fn Node.persist<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move hard_state: Option<raft.raftpb.HardState>, move entries: Vec<raft.raftpb.Entry>, move snapshot: Option<raft.raftpb.Snapshot>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError } {
+    let ack = std.sync.Channel.new<Option<LogError>>(1)
+    defer std.sync.Channel.release(move ack)
+    let ack_tx = ack.sink()
+    let ack_rx = ack.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move ack_rx)
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Persist { cmd: PersistCmd { hard_state, entries, snapshot, ack: ack_tx } })
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+        .Err(.Full { item }) => {
+            consume_node_cmd(move item)
+            fail NodeError.Stopped
+        }
+    }
+    let outcome = race {
+        {
+            let wait: PersistWait = try {
+                let value = ack_rx.recv()?
+                PersistWait.Done { error: value }
+            } catch {
+                std.sync.ChannelClosed { .. } => PersistWait.Stopped
+            }
+            wait
+        },
+        {
+            let _ = done_rx.recv() ?? {}
+            PersistWait.Stopped
+        },
+    }
+    match move outcome {
+        .Done { error } => match move error {
+            .Some(e) => fail e,
+            .None => {},
+        },
+        .Stopped => fail NodeError.Stopped,
+    }
+}
+
+// Stop signals the run loop and blocks until it has exited; idempotent like
+// Go's Stop.
+pub fn Node.stop<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () {
+    let done_rx = node.done.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move done_rx)
+    let probe = done_rx.try_recv()
+    if probe is .Err(.Closed) {
+        return
+    }
+    let tx = node.cmdc.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let send = tx.try_send(NodeCmd.Stop)
+    match move send {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => consume_node_cmd(move item),
+        .Err(.Full { item }) => consume_node_cmd(move item),
+    }
+    // Blocks until the run loop closes done (Go's <-n.done).
+    let _ = done_rx.recv() ?? {}
+}
+
+// The actor run loop — a port of Go's node.run select loop. The caller spawns
+// it with `fork { node.run() }` inside their scope. All RawNode access happens
+// here; every command acknowledges exactly where Go's unbuffered send would
+// complete. Commands travel through one unbounded channel (NodeCmd) and the
+// loop blocks in a plain recv: Blood's VM engine crashes when a fiber parked
+// in std.sync.wait_any shares the scheduler with timer waits, so wait_any is
+// not used (plans/node-api.md).
+pub fn Node.run<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () {
+    let raw_rx = node.raw_slot.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move raw_rx)
+    let taken: Option<RawNode<S>> = try {
+        .Some(raw_rx.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None
+    }
+    if move taken is .Some(raw) {
+        node_run_loop(node, mut raw)
+    }
+}
+
+priv fn node_run_loop<S: Storage + StorageWrite + std.Portable>(node: Node<S>, mut raw: RawNode<S>) -> () {
+    let cmd_rx = node.cmdc.ch.with_receiver { r => r.share() }
+    defer std.sync.Receiver.release(move cmd_rx)
+    let done_tx = node.done.ch.sink()
+    defer std.sync.Sink.release(move done_tx)
+
+    let async_writes = raw.async_storage_writes
+    let last_lead: u64 = NONE
+    let removed_block: bool = false
+    let advance_pending: bool = false
+    let rd: Option<Ready> = .None
+    let pending_ready: std.Vec<std.sync.Sink<Ready>> = std.Vec.new_linear<std.sync.Sink<Ready>>()
+    let pending_props: std.Vec<PropCmd> = std.Vec.new_linear<PropCmd>()
+    let pending_advances: std.Vec<AdvanceCmd> = std.Vec.new_linear<AdvanceCmd>()
+    defer {
+        std.Vec.drain_with(move pending_ready, |move sink| std.sync.Sink.release(move sink))
+        std.Vec.drain_with(move pending_props, |move cmd| consume_prop_cmd(move cmd))
+        std.Vec.drain_with(move pending_advances, |move cmd| consume_advance_cmd(move cmd))
+    }
+    let running: bool = true
+
+    while running {
+        // Loop top, mirroring Go's run loop: populate the Ready when one is
+        // due (Go: advancec == nil && HasReady), detect leader changes (which
+        // re-arm the proposal path), answer stashed Ready requests, process a
+        // stashed Advance once a Ready was delivered, and drain stashed
+        // proposals once proposals are allowed again.
+        if !advance_pending {
+            // A storage failure here stops the loop, like Go's run returning
+            // after a failed HasReady/Ready (the ?? default makes the stop
+            // explicit; plans/node-api.md).
+            let has: bool = raw.has_ready() ?? {
+                running = false
+                false
+            }
+            if running {
+                if has {
+                    let next: Ready = raw.ready_without_accept() ?? {
+                        running = false
+                        Ready {}
+                    }
+                    if running {
+                        rd = .Some(next)
+                    }
+                } else {
+                    rd = .None
+                }
+            }
+        }
+        if running && raw.raft.lead != last_lead {
+            last_lead = raw.raft.lead
+            removed_block = false
+        }
+        let proposals_allowed = running && raw.raft.lead != NONE && !removed_block
+        if running && !pending_ready.is_empty() && rd.is_some() {
+            // The pop cannot fail (guarded by the is_empty check above); a
+            // NotFound would mean the loop invariant broke, so stop.
+            let pop_result: std.Result<std.sync.Sink<Ready>, std.NotFound> = try {
+                pending_ready.pop_linear()?
+            }
+            match move pop_result {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(reply) => {
+                    let current = std.mem.take(mut rd)
+                    match move current {
+                        .Some(ready) => {
+                            let send = reply.try_send(ready.clone())
+                            match move send {
+                                .Ok(()) => {
+                                    let accept_failed: bool = false
+                                    let _ = accept_ready(mut raw, ready) ?? {
+                                        accept_failed = true
+                                    }
+                                    if accept_failed {
+                                        running = false
+                                    } else {
+                                        advance_pending = !async_writes
+                                    }
+                                    std.sync.Sink.release(move reply)
+                                }
+                                .Err(.Closed { item }) => {
+                                    // The requester left (test timeout):
+                                    // recover the Ready without accepting it
+                                    // and drop the request.
+                                    rd = .Some(item)
+                                    std.sync.Sink.release(move reply)
+                                }
+                                .Err(.Full { item }) => {
+                                    rd = .Some(item)
+                                    std.sync.Sink.release(move reply)
+                                }
+                            }
+                        }
+                        .None => {
+                            pending_ready.push_linear(move reply)
+                        }
+                    }
+                }
+            }
+        }
+        if running && advance_pending && !pending_advances.is_empty() {
+            // The pop cannot fail (guarded by the is_empty check above).
+            let pop_result: std.Result<AdvanceCmd, std.NotFound> = try {
+                pending_advances.pop_linear()?
+            }
+            match move pop_result {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(cmd) => {
+                    match move cmd {
+                        AdvanceCmd { ack } => {
+                            let ack_send = ack.try_send(())
+                            let _ = ack_send
+                            std.sync.Sink.release(move ack)
+                            let _ = raw.advance(Ready {}) ?? {}
+                            advance_pending = false
+                            rd = .None
+                        }
+                    }
+                }
+            }
+        }
+        if running && proposals_allowed {
+            while running && !pending_props.is_empty() {
+                // The pop cannot fail (guarded by the is_empty check above).
+                let pop_result: std.Result<PropCmd, std.NotFound> = try {
+                    pending_props.pop_linear()?
+                }
+                match move pop_result {
+                    .Err(_) => {
+                        running = false
+                    }
+                    .Ok(cmd) => node_process_prop(mut raw, move cmd),
+                }
+            }
+        }
+        if !running {
+            break
+        }
+
+        // Block for the next command (Go's select).
+        let incoming: Option<NodeCmd> = try {
+            .Some(cmd_rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        match move incoming {
+            .None => running = false,
+            .Some(cmd) => {
+                match move cmd {
+                    .Stop => running = false,
+                    .Recv { cmd: c } => {
+                        // recvc: acknowledge receipt, filter responses from
+                        // unknown peers, then step (Go ignores the step error).
+                        match move c {
+                            RecvCmd { message, ack } => {
+                                let ack_send = ack.try_send(())
+                                let _ = ack_send
+                                std.sync.Sink.release(move ack)
+                                let message_type = message.message_type ?? .MsgHup
+                                let from = message.from_id ?? NONE
+                                let known = raw.raft.trk.progress.contains(from)
+                                if !(is_response_msg(message_type) && !is_local_msg_target(from) && !known) {
+                                    // Go ignores the recvc step error.
+                                    let _ = raw.raft.step(.Some(message)) ?? { StepOutcome {} }
+                                }
+                            }
+                        }
+                    }
+                    .Prop { cmd: c } => {
+                        // propc: process now when proposals are allowed,
+                        // otherwise stash until a leader change re-arms the
+                        // path (Go's nil propc channel blocks the sender).
+                        if proposals_allowed {
+                            node_process_prop(mut raw, move c)
+                        } else {
+                            pending_props.push_linear(move c)
+                        }
+                    }
+                    .Conf { cmd: c } => {
+                        // confc: apply the change, answer on confstatec, and
+                        // block proposals when this node removed itself (Go's
+                        // propc = nil). A failed apply stops the loop (Go's
+                        // run returns after the failed ApplyConfChange).
+                        match move c {
+                            ConfCmd { change } => {
+                                let id = raw.raft.id
+                                let ok_before = raw.raft.trk.progress.contains(id)
+                                let apply_failed: bool = false
+                                let cs: raft.raftpb.ConfState = raw.raft.apply_conf_change(change) ?? {
+                                    apply_failed = true
+                                    raft.raftpb.ConfState {}
+                                }
+                                if apply_failed {
+                                    running = false
+                                } else {
+                                    let ok_after = raw.raft.trk.progress.contains(id)
+                                    if ok_before && !ok_after {
+                                        let found: bool = false
+                                        for voter in cs.voters {
+                                            if voter == id {
+                                                found = true
+                                            }
+                                        }
+                                        for voter in cs.voters_outgoing {
+                                            if voter == id {
+                                                found = true
+                                            }
+                                        }
+                                        if !found {
+                                            removed_block = true
+                                        }
+                                    }
+                                    let tx = node.confstatec.ch.sink()
+                                    let send = tx.try_send(cs)
+                                    let _ = send
+                                    std.sync.Sink.release(move tx)
+                                }
+                            }
+                        }
+                    }
+                    .Tick => {
+                        // Go's Tick has no error return; a Blood tick failure
+                        // is ignored explicitly (plans/node-api.md).
+                        let _ = raw.tick() ?? { StepOutcome {} }
+                    }
+                    .Advance { cmd: c } => {
+                        // advancec: Go arms this channel only after a Ready was
+                        // delivered without async writes; early Advance calls
+                        // stash until then.
+                        if advance_pending {
+                            match move c {
+                                AdvanceCmd { ack } => {
+                                    let ack_send = ack.try_send(())
+                                    let _ = ack_send
+                                    std.sync.Sink.release(move ack)
+                                    let _ = raw.advance(Ready {}) ?? {}
+                                    advance_pending = false
+                                    rd = .None
+                                }
+                            }
+                        } else {
+                            pending_advances.push_linear(move c)
+                        }
+                    }
+                    .Status { cmd: c } => {
+                        let status = raw.status()
+                        let send = c.reply.try_send(status)
+                        let _ = send
+                        consume_status_cmd(move c)
+                    }
+                    .Persist { cmd: c } => {
+                        match move c {
+                            PersistCmd { hard_state, entries, snapshot, ack } => {
+                                // Both failing writes raise LogError only, so
+                                // the real error is transported back to the
+                                // persist caller (Go panics on storage errors;
+                                // Blood reports them, plans/node-api.md).
+                                let persist_result: std.Result<(), LogError> = try {
+                                    if move snapshot is .Some(snap) {
+                                        StorageWrite.write_snapshot(mut raw.raft.raft_log.storage, snap)?
+                                    }
+                                    if move hard_state is .Some(state) {
+                                        StorageWrite.write_hard_state(mut raw.raft.raft_log.storage, move state)
+                                    }
+                                    if !entries.is_empty() {
+                                        StorageWrite.append_entries(mut raw.raft.raft_log.storage, entries)?
+                                    }
+                                    ()
+                                }
+                                let result: Option<LogError> = match move persist_result {
+                                    .Ok(_) => .None,
+                                    .Err(e) => .Some(e),
+                                }
+                                let ack_send = ack.try_send(result)
+                                let _ = ack_send
+                                std.sync.Sink.release(move ack)
+                            }
+                        }
+                    }
+                    .Debug { cmd: c } => {
+                        let info = NodeDebugInfo {
+                            election_elapsed: raw.raft.election_elapsed,
+                            heartbeat_elapsed: raw.raft.heartbeat_elapsed,
+                            lead: raw.raft.lead,
+                            term: raw.raft.term,
+                            state: raw.raft.state,
+                            applied: raw.raft.raft_log.applied,
+                        }
+                        let send = c.reply.try_send(info)
+                        let _ = send
+                        consume_debug_cmd(move c)
+                    }
+                    .ReadyReq { cmd: c } => {
+                        // readyreqc: stash the request; the loop top answers it
+                        // once a Ready is populated (Go's blocked receiver on
+                        // readyc).
+                        match move c {
+                            ReadyCmd { reply } => pending_ready.push_linear(move reply),
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    // Run loop exit: close done so every waiter wakes (Go's close(n.done)).
+    std.sync.Sink.close(done_tx)
+}

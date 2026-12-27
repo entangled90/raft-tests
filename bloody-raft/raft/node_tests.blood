@@ -1,0 +1,1181 @@
+namespace raft
+
+// Port of the pinned etcd/raft v3.7.0 node_test.go / node_util_test.go suite
+// against the Blood Node driver (raft/node.blood). See plans/node-api.md for
+// the test-by-test mapping and the documented adaptations.
+//
+// Run deterministically on the VM fiber engine:
+//   blood test --engine vm raft/node_tests.blood
+// and natively:
+//   blood test raft/node_tests.blood
+//
+// Harness pattern (port of newNodeTestHarness): each test spawns the run loop
+// with `fork { node.run() }` inside a scope and defers stop/join/close so the
+// linear handles are consumed on every exit path, including `?` early exits
+// (Blood tasks are lexically scoped — plans/node-api.md).
+
+// readyWithTimeout port: one second, fails with NodeError.Stopped on timeout.
+priv fn ready_with_timeout<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> Ready needs { std.tasks.Tasks } fails { NodeError } {
+    node.ready_timeout(1_000_000_000)?
+}
+
+// Returns the Ready if one arrives within timeout_ns, else .None — the shape
+// of the Go tests' `select { case rd := <-readyc: ...; case <-time.After(d): }`.
+// ready_timeout fails only with NodeError (Stopped on timeout or node stop),
+// so the single-type try + match maps every failure to .None explicitly.
+priv fn node_ready_or_none<S: Storage + StorageWrite + std.Portable>(node: Node<S>, timeout_ns: u64) -> Option<Ready> needs { std.tasks.Tasks } {
+    let result: std.Result<Ready, NodeError> = try {
+        node.ready_timeout(timeout_ns)?
+    }
+    match move result {
+        .Ok(ready) => .Some(ready),
+        .Err(_) => .None,
+    }
+}
+
+// Maps a proposal outcome to a stable string so fork bodies (which cannot
+// fail) can report it through a channel. Enumerates every failure family
+// Node.propose can raise — Blood catch arms bind per variant, so the mapping
+// is explicit rather than a catch-all (plans/node-api.md).
+priv fn node_propose_outcome<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move data: Vec<u8>, cancel: Option<std.tasks.CancelToken>) -> str needs { std.tasks.Tasks } {
+    try {
+        node.propose(data, cancel)?
+        "ok"
+    } catch {
+        NodeError.Stopped => "stopped",
+        NodeError.Cancelled => "cancelled",
+        NodeError.NoPeers => "no-peers",
+        LogError.Compacted => "log-error",
+        LogError.Unavailable => "log-error",
+        LogError.SnapOutOfDate => "log-error",
+        LogError.SnapshotTemporarilyUnavailable => "log-error",
+        LogError.EntriesOutOfBounds { .. } => "log-error",
+        LogError.SnapshotOutOfBounds { .. } => "log-error",
+        LogError.CompactOutOfBounds { .. } => "log-error",
+        LogError.MissingEntry { .. } => "log-error",
+        LogError.EmptyAppend => "log-error",
+        LogError.InvalidSlice { .. } => "log-error",
+        LogError.SliceOutOfBounds { .. } => "log-error",
+        LogError.ConflictWithCommitted { .. } => "log-error",
+        LogError.AppendBeforeCommitted { .. } => "log-error",
+        LogError.CommitOutOfBounds { .. } => "log-error",
+        LogError.AppliedOutOfBounds { .. } => "log-error",
+        LogError.ApplyingOutOfBounds { .. } => "log-error",
+        LogError.ApplyingSizeNotPositive { .. } => "log-error",
+        LogError.EmptyScan { .. } => "log-error",
+        LogError.UnexpectedStorage => "log-error",
+        RaftError.Message { .. } => "raft-error",
+        RaftError.ProposalDropped => "proposal-dropped",
+        raft.tracker.TrackerError.InflightsFull => "tracker-error",
+        raft.tracker.TrackerError.UnhandledState { .. } => "tracker-error",
+        raft.tracker.TrackerError.UnexpectedState => "tracker-error",
+        raft.tracker.TrackerError.InvalidStateType { .. } => "tracker-error",
+    }
+}
+
+// Persists the Ready's entries through the node-owned storage, matching the
+// Go tests' s.Append(rd.Entries) on the shared storage pointer.
+priv fn node_persist_entries<S: Storage + StorageWrite + std.Portable>(node: Node<S>, ready: Ready) -> () needs { std.tasks.Tasks } fails { NodeError, LogError } {
+    node.persist(.None, ready.entries.clone(), .None)?
+}
+
+// Drives a single node to leadership through the Node API (bounded attempts).
+priv fn node_campaign_leader<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    node.campaign(.None)?
+    let attempts: u64 = 0
+    while attempts < 16 {
+        let ready = ready_with_timeout(node)?
+        let leader = if ready.soft_state is .Some(state) { state.lead == 1 } else { false }
+        node_persist_entries(node, ready)?
+        node.advance()
+        if leader {
+            return
+        }
+        attempts += 1
+    }
+    fail NodeError.Stopped
+}
+
+test "Node smoke: campaign, ready cycles, propose and commit through the driver" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node_campaign_leader(node)?
+            let status = node.status()
+            assert status.basic.soft_state.lead == 1
+            assert status.basic.soft_state.raft_state is .StateLeader
+
+            node.propose(std.bytes.of_str("foo"), .None)?
+            let attempts: u64 = 0
+            let committed: bool = false
+            while attempts < 16 && !committed {
+                let ready = ready_with_timeout(node)?
+                for entry in ready.committed_entries {
+                    if entry.data is .Some(data) {
+                        if data == std.bytes.of_str("foo") {
+                            committed = true
+                        }
+                    }
+                }
+                node_persist_entries(node, ready)?
+                node.advance()
+                attempts += 1
+            }
+            assert committed
+        }
+    }
+}
+
+test "Node.stop is idempotent and Status empties after stop" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let status = node.status()
+            assert status.basic.id == 1
+            node.stop()
+            let empty = node.status()
+            assert empty.basic.id == 0
+            node.stop()
+        }
+    }
+}
+
+test "Node.tick increments election elapsed through the run loop" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let before = node.debug_info()
+            node.tick()
+            let attempts: u64 = 0
+            let after = node.debug_info()
+            while after.election_elapsed == before.election_elapsed && attempts < 100 {
+                after = node.debug_info()
+                attempts += 1
+            }
+            assert after.election_elapsed == before.election_elapsed + 1
+        }
+    }
+}
+
+// Port of TestNodeStep: the routing table for every MessageType. Go builds a
+// bare node with buffered propc/recvc channels and asserts which channel each
+// message type lands on; Blood asserts the same table through the extracted
+// node_route helper that Node.step / Node.step_internal use (plans/node-api.md).
+test "NodeStep: message routing table matches Go's propc/recvc split" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        // Proposals route to the proposal path (Go's propc).
+        assert node_route(.MsgProp, NONE, true) is .Proposal
+        // Local messages from a non-local target are ignored by public Step.
+        assert node_route(.MsgHup, NONE, true) is .Ignore
+        assert node_route(.MsgBeat, NONE, true) is .Ignore
+        assert node_route(.MsgUnreachable, NONE, true) is .Ignore
+        assert node_route(.MsgSnapStatus, NONE, true) is .Ignore
+        assert node_route(.MsgCheckQuorum, NONE, true) is .Ignore
+        assert node_route(.MsgStorageAppend, NONE, true) is .Ignore
+        assert node_route(.MsgStorageAppendResp, NONE, true) is .Ignore
+        assert node_route(.MsgStorageApply, NONE, true) is .Ignore
+        assert node_route(.MsgStorageApplyResp, NONE, true) is .Ignore
+        // Everything else routes to the receive path (Go's recvc).
+        assert node_route(.MsgApp, NONE, true) is .Receive
+        assert node_route(.MsgAppResp, NONE, true) is .Receive
+        assert node_route(.MsgVote, NONE, true) is .Receive
+        assert node_route(.MsgVoteResp, NONE, true) is .Receive
+        assert node_route(.MsgSnap, NONE, true) is .Receive
+        assert node_route(.MsgHeartbeat, NONE, true) is .Receive
+        assert node_route(.MsgHeartbeatResp, NONE, true) is .Receive
+        assert node_route(.MsgTransferLeader, NONE, true) is .Receive
+        assert node_route(.MsgTimeoutNow, NONE, true) is .Receive
+        assert node_route(.MsgReadIndex, NONE, true) is .Receive
+        assert node_route(.MsgReadIndexResp, NONE, true) is .Receive
+        assert node_route(.MsgPreVote, NONE, true) is .Receive
+        assert node_route(.MsgPreVoteResp, NONE, true) is .Receive
+        assert node_route(.MsgForgetLeader, NONE, true) is .Receive
+        // Go's internal n.step has no local-message filter.
+        assert node_route(.MsgHup, NONE, false) is .Receive
+        assert node_route(.MsgProp, NONE, false) is .Proposal
+        // Local messages addressed to a local target are not ignored.
+        assert node_route(.MsgHup, LOCAL_APPEND_THREAD, true) is .Receive
+        assert node_route(.MsgStorageAppend, LOCAL_APPEND_THREAD, true) is .Receive
+    }
+}
+
+// Port of TestNodeStepUnblock: Stop and cancel unblock a blocked Step. Go
+// uses a node with no run loop and closes n.done directly; Blood always runs
+// the loop, so the blocked proposal is stashed (no leader) and unblocked by
+// the loop's exit teardown (Stop) or the cancel token (plans/node-api.md).
+test "NodeStepUnblock: Stop and cancel unblock a blocked proposal" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        // Case 1: Stop unblocks with ErrStopped.
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let resultc = std.sync.Channel.new<str>(1)
+            let result_rx = resultc.with_receiver { r => r.share() }
+            let proposer = fork {
+                let outcome = node_propose_outcome(node, std.bytes.of_str("somedata"), .None)
+                let tx = resultc.sink()
+                let sent = tx.try_send(outcome)
+                let _ = sent
+                std.sync.Sink.release(move tx)
+            }
+            let _ = std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? {}
+            let probe = result_rx.try_recv()
+            assert probe is .Err(.Empty)
+            node.stop()
+            let first: str = try { result_rx.recv()? } catch { std.sync.ChannelClosed { .. } => "recv-failed" }
+            assert first == "stopped"
+            proposer.join_ok()
+            std.sync.Receiver.release(move result_rx)
+            std.sync.Channel.release(move resultc)
+        }
+        // Case 2: cancel unblocks with ErrCancelled.
+        let config2 = test_config(1, storage_with_peers([1])?)
+        let node2 = restart_node(config2)?
+        let source = std.tasks.CancelSource.new()
+        scope {
+            let task = fork {
+                node2.run()
+            }
+            defer {
+                node2.stop()
+                task.join_ok()
+                Node.close(move node2)
+            }
+            let resultc = std.sync.Channel.new<str>(1)
+            let result_rx = resultc.with_receiver { r => r.share() }
+            let proposer = fork {
+                let shared = source.share()
+                let token = shared.token()
+                let outcome = node_propose_outcome(node2, std.bytes.of_str("somedata"), .Some(token))
+                let tx = resultc.sink()
+                let sent = tx.try_send(outcome)
+                let _ = sent
+                std.sync.Sink.release(move tx)
+                std.tasks.CancelSource.close(move shared)
+            }
+            let _ = std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? {}
+            let probe = result_rx.try_recv()
+            assert probe is .Err(.Empty)
+            source.cancel()
+            let second: str = try { result_rx.recv()? } catch { std.sync.ChannelClosed { .. } => "recv-failed" }
+            assert second == "cancelled"
+            proposer.join_ok()
+            std.sync.Receiver.release(move result_rx)
+            std.sync.Channel.release(move resultc)
+            std.tasks.CancelSource.close(move source)
+        }
+    }
+}
+
+// Port of TestNodePropose. Go hooks r.step to capture the stepped MsgProp;
+// Blood closures cannot be stored in raft fields, so the port asserts the
+// proposal reaches the log through the Ready entries (plans/node-api.md).
+test "NodePropose: proposal reaches the underlying raft via Ready entries" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node_campaign_leader(node)?
+            node.propose(std.bytes.of_str("somedata"), .None)?
+            let attempts: u64 = 0
+            let seen: bool = false
+            while attempts < 16 && !seen {
+                let ready = ready_with_timeout(node)?
+                for i in 0..ready.entries.len() {
+                    if ready.entries[i].data is .Some(data) {
+                        if data == std.bytes.of_str("somedata") {
+                            seen = true
+                        }
+                    }
+                }
+                node_persist_entries(node, ready)?
+                node.advance()
+                attempts += 1
+            }
+            assert seen
+        }
+    }
+}
+
+// Port of TestNodeProposeConfig: same adaptation as NodePropose — the conf
+// change proposal is asserted through the Ready entries (marshaled V1 data).
+test "NodeProposeConfig: conf change proposal reaches raft with marshaled data" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node_campaign_leader(node)?
+            let cc = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }
+            let ccdata = raft.raftpb.ConfChange.encode(cc)
+            node.propose_conf_change(raft.raftpb.ConfChangeI.V1(cc), .None)?
+            let attempts: u64 = 0
+            let seen: bool = false
+            while attempts < 16 && !seen {
+                let ready = ready_with_timeout(node)?
+                for i in 0..ready.entries.len() {
+                    let entry = ready.entries[i]
+                    if entry.entry_type is .Some(.EntryConfChange) {
+                        if entry.data is .Some(data) {
+                            if data == ccdata {
+                                seen = true
+                            }
+                        }
+                    }
+                }
+                node_persist_entries(node, ready)?
+                node.advance()
+                attempts += 1
+            }
+            assert seen
+        }
+    }
+}
+
+// Port of TestBlockProposal: a proposal blocks while the node does not know
+// the leader and unblocks once Campaign makes it leader.
+test "NodeBlockProposal: proposal blocks until a leader is known" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            let resultc = std.sync.Channel.new<str>(1)
+            let result_rx = resultc.with_receiver { r => r.share() }
+            let proposer = fork {
+                let outcome = node_propose_outcome(node, std.bytes.of_str("somedata"), .None)
+                let tx = resultc.sink()
+                let sent = tx.try_send(outcome)
+                let _ = sent
+                std.sync.Sink.release(move tx)
+            }
+            // All linear handles are consumed here so `?` early exits in the
+            // body still tear everything down (plans/node-api.md).
+            defer {
+                node.stop()
+                task.join_ok()
+                proposer.join_ok()
+                std.sync.Receiver.release(move result_rx)
+                std.sync.Channel.release(move resultc)
+                Node.close(move node)
+            }
+            let _ = std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? {}
+            let probe = result_rx.try_recv()
+            assert probe is .Err(.Empty)
+            node.campaign(.None)?
+            let ready = ready_with_timeout(node)?
+            node_persist_entries(node, ready)?
+            node.advance()
+            let first: str = try { result_rx.recv()? } catch { std.sync.ChannelClosed { .. } => "recv-failed" }
+            assert first == "ok"
+        }
+    }
+}
+
+// Asserts an entry's term, index and data (Go's requireEqualEntries).
+priv fn node_assert_entry(entry: raft.raftpb.Entry, term: u64, index: u64, expected_data: Option<Vec<u8>>) -> () {
+    assert entry.term == .Some(term)
+    assert entry.index == .Some(index)
+    if expected_data is .Some(expected) {
+        if entry.data is .Some(actual) {
+            assert actual == expected
+        } else {
+            assert false
+        }
+    } else {
+        assert entry.data is .None
+    }
+}
+
+// Drives Ready cycles until no Ready arrives within the poll timeout,
+// persisting entries, optionally applying V1 conf changes from committed
+// entries, and collecting every committed entry. Port of the Go tests'
+// background ready loop (plans/node-api.md).
+priv fn node_drain_readys<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move collected: Vec<raft.raftpb.Entry>, apply_conf: bool) -> Vec<raft.raftpb.Entry> needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError } {
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let got = node_ready_or_none(node, 50_000_000)
+        match move got {
+            .None => return collected,
+            .Some(ready) => {
+                for i in 0..ready.committed_entries.len() {
+                    collected.push(ready.committed_entries[i].clone())
+                }
+                node_persist_entries(node, ready)?
+                if apply_conf {
+                    for i in 0..ready.committed_entries.len() {
+                        let entry = ready.committed_entries[i]
+                        if entry.entry_type is .Some(.EntryConfChange) {
+                            let change = decode_conf_change(entry)?
+                            let applied = node.apply_conf_change(change)
+                            let _ = applied
+                        }
+                    }
+                }
+                node.advance()
+                rounds += 1
+            }
+        }
+    }
+    collected
+}
+
+// StorageWrite for the ignore-size-hint storage reused from
+// rawnode_tests.blood (TestNodeCommitPaginationAfterRestart port).
+impl StorageWrite for IgnoreSizeHintMemStorage {
+    fn append_entries(mut storage: Self, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+        MemoryStorage.append(mut storage.inner, entries)?
+    }
+
+    fn write_hard_state(mut storage: Self, move state: raft.raftpb.HardState) -> () {
+        MemoryStorage.set_hard_state(mut storage.inner, .Some(state))
+    }
+
+    fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+        MemoryStorage.apply_snapshot(mut storage.inner, snapshot)?
+    }
+}
+
+// Port of TestNodeProposeAddDuplicateNode: two proposes to add the same node
+// must not affect the later propose to add a new node. Go runs a background
+// ready loop with a ticker; the port drives the same cycle sequentially
+// (plans/node-api.md).
+test "NodeProposeAddDuplicateNode: duplicate add does not affect later add" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node.campaign(.None)?
+            let collected: Vec<raft.raftpb.Entry> = node_drain_readys(node, [], true)?
+            let cc1 = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }
+            let ccdata1 = raft.raftpb.ConfChange.encode(cc1)
+            node.propose_conf_change(raft.raftpb.ConfChangeI.V1(cc1), .None)?
+            collected = node_drain_readys(node, collected, true)?
+            // Try adding the same node again.
+            node.propose_conf_change(raft.raftpb.ConfChangeI.V1(raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }), .None)?
+            collected = node_drain_readys(node, collected, true)?
+            // The new node join should be ok.
+            let cc2 = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }
+            let ccdata2 = raft.raftpb.ConfChange.encode(cc2)
+            node.propose_conf_change(raft.raftpb.ConfChangeI.V1(cc2), .None)?
+            collected = node_drain_readys(node, collected, true)?
+            assert collected.len() == 4
+            if collected[1].data is .Some(d1) {
+                assert d1 == ccdata1
+            } else {
+                assert false
+            }
+            if collected[3].data is .Some(d3) {
+                assert d3 == ccdata2
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+// Port of TestNodeProposeWaitDropped. Go forces the drop through a step hook;
+// Blood uses the real drop condition — a leader with a leadership transfer in
+// progress drops proposals with ErrProposalDropped (plans/node-api.md).
+test "NodeProposeWaitDropped: proposal dropped during leadership transfer" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node_campaign_leader(node)?
+            // Add voter 2 directly so the transfer has a target in config.
+            let add2 = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }
+            let state = node.apply_conf_change(raft.raftpb.ConfChangeI.V1(add2))
+            if state is .Some(cs) {
+                assert cs.voters.len() == 2
+            } else {
+                assert false
+            }
+            // Start a leadership transfer to node 2, which never responds.
+            node.transfer_leadership(1, 2, .None)
+            let outcome = node_propose_outcome(node, std.bytes.of_str("test_dropping"), .None)
+            assert outcome == "proposal-dropped"
+        }
+    }
+}
+
+// Port of TestNodeStart: a bootstrapped node emits the expected Ready
+// sequence and accepts and commits proposals.
+test "NodeStart: bootstrapped node emits the expected Ready sequence" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let cc = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }
+        let ccdata = raft.raftpb.ConfChange.encode(cc)
+        let config = test_config(1, MemoryStorage.new())
+        let node = start_node(config, [Peer { id: 1 }])?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            // wants[0]: the bootstrap Ready.
+            let rd0 = ready_with_timeout(node)?
+            if rd0.hard_state is .Some(hs) {
+                assert hs.term == .Some(1)
+                assert hs.vote == .Some(0)
+                assert hs.commit == .Some(1)
+            } else {
+                assert false
+            }
+            assert rd0.entries.len() == 1
+            assert rd0.entries[0].entry_type is .Some(.EntryConfChange)
+            node_assert_entry(rd0.entries[0], 1, 1, .Some(ccdata.clone()))
+            assert rd0.committed_entries.len() == 1
+            node_assert_entry(rd0.committed_entries[0], 1, 1, .Some(ccdata.clone()))
+            assert rd0.must_sync
+            node_persist_entries(node, rd0)?
+            node.advance()
+            node.campaign(.None)?
+            // Persist vote.
+            let rd1 = ready_with_timeout(node)?
+            node_persist_entries(node, rd1)?
+            node.advance()
+            // Append empty entry.
+            let rd2 = ready_with_timeout(node)?
+            node_persist_entries(node, rd2)?
+            node.advance()
+            node.propose(std.bytes.of_str("foo"), .None)?
+            // wants[1].
+            let rd3 = ready_with_timeout(node)?
+            if rd3.hard_state is .Some(hs) {
+                assert hs.term == .Some(2)
+                assert hs.vote == .Some(1)
+                assert hs.commit == .Some(2)
+            } else {
+                assert false
+            }
+            assert rd3.entries.len() == 1
+            node_assert_entry(rd3.entries[0], 2, 3, .Some(std.bytes.of_str("foo")))
+            assert rd3.committed_entries.len() == 1
+            node_assert_entry(rd3.committed_entries[0], 2, 2, .None)
+            assert rd3.must_sync
+            node_persist_entries(node, rd3)?
+            node.advance()
+            // wants[2].
+            let rd4 = ready_with_timeout(node)?
+            if rd4.hard_state is .Some(hs) {
+                assert hs.term == .Some(2)
+                assert hs.vote == .Some(1)
+                assert hs.commit == .Some(3)
+            } else {
+                assert false
+            }
+            assert rd4.entries.len() == 0
+            assert rd4.committed_entries.len() == 1
+            node_assert_entry(rd4.committed_entries[0], 2, 3, .Some(std.bytes.of_str("foo")))
+            assert !rd4.must_sync
+            node_persist_entries(node, rd4)?
+            node.advance()
+            // No further Ready within 1ms (Go: time.After(time.Millisecond)).
+            assert node_ready_or_none(node, 1_000_000) is .None
+        }
+    }
+}
+
+// Port of TestNodeRestart: a restarted node emits exactly one Ready with the
+// committed entries and no HardState change.
+test "NodeRestart: restart emits committed entries without HardState change" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let storage = MemoryStorage.new()
+        storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(1) }))
+        storage.append([
+            raft.raftpb.Entry { term: .Some(1), index: .Some(1) },
+            raft.raftpb.Entry { term: .Some(1), index: .Some(2), data: .Some(std.bytes.of_str("foo")) },
+        ])?
+        let config = test_config(1, storage)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let ready = ready_with_timeout(node)?
+            assert ready.hard_state is .None
+            assert ready.entries.len() == 0
+            assert ready.committed_entries.len() == 1
+            node_assert_entry(ready.committed_entries[0], 1, 1, .None)
+            assert !ready.must_sync
+            node_persist_entries(node, ready)?
+            node.advance()
+            assert node_ready_or_none(node, 1_000_000) is .None
+        }
+    }
+}
+
+// Port of TestNodeRestartFromSnapshot: restart from a snapshot emits the
+// post-snapshot committed entries and no HardState change.
+test "NodeRestartFromSnapshot: restart from snapshot emits committed entries" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let storage = MemoryStorage.new()
+        storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(3) }))
+        storage.apply_snapshot(raft.raftpb.Snapshot {
+            metadata: .Some(raft.raftpb.SnapshotMetadata {
+                conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+                index: .Some(2),
+                term: .Some(1),
+            }),
+        })?
+        storage.append([raft.raftpb.Entry { term: .Some(1), index: .Some(3), data: .Some(std.bytes.of_str("foo")) }])?
+        let config = test_config(1, storage)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let ready = ready_with_timeout(node)?
+            assert ready.hard_state is .None
+            assert ready.committed_entries.len() == 1
+            node_assert_entry(ready.committed_entries[0], 1, 3, .Some(std.bytes.of_str("foo")))
+            assert !ready.must_sync
+            node_persist_entries(node, ready)?
+            node.advance()
+            assert node_ready_or_none(node, 1_000_000) is .None
+        }
+    }
+}
+
+// Port of TestNodeAdvance: after Advance following a proposal append, another
+// Ready (the commit) becomes available.
+test "NodeAdvance: Ready available after Advance" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node.campaign(.None)?
+            // Persist vote.
+            let rd1 = ready_with_timeout(node)?
+            node_persist_entries(node, rd1)?
+            node.advance()
+            // Append empty entry.
+            let rd2 = ready_with_timeout(node)?
+            node_persist_entries(node, rd2)?
+            node.advance()
+            node.propose(std.bytes.of_str("foo"), .None)?
+            let rd3 = ready_with_timeout(node)?
+            node_persist_entries(node, rd3)?
+            node.advance()
+            // Go: expect Ready after Advance within 100ms.
+            assert node_ready_or_none(node, 100_000_000) is .Some(_)
+        }
+    }
+}
+
+// Port of TestNodeProposeAddLearnerNode: applying an add-learner conf change
+// returns a ConfState with the new learner and unchanged voters. Go applies
+// from a background loop scanning rd.Entries; the port drives sequentially.
+test "NodeProposeAddLearnerNode: apply returns new learner state" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node_campaign_leader(node)?
+            let cc = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }
+            node.propose_conf_change(raft.raftpb.ConfChangeI.V1(cc), .None)?
+            let attempts: u64 = 0
+            let applied: bool = false
+            while attempts < 16 && !applied {
+                let ready = ready_with_timeout(node)?
+                for i in 0..ready.entries.len() {
+                    let entry = ready.entries[i]
+                    if entry.entry_type is .Some(.EntryConfChange) {
+                        let change = decode_conf_change(entry)?
+                        let state = node.apply_conf_change(change)
+                        if state is .Some(cs) {
+                            assert cs.learners.len() > 0
+                            assert cs.learners[0] == 2
+                            assert cs.voters.len() == 1
+                            applied = true
+                        }
+                    }
+                }
+                node_persist_entries(node, ready)?
+                node.advance()
+                attempts += 1
+            }
+            assert applied
+        }
+    }
+}
+
+// Port of TestCommitPagination: with MaxCommittedSizePerReady 2048, three
+// 1000-byte proposals commit in two batches (2 then 1).
+test "NodeCommitPagination: committed entries paginate by size" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        config.max_committed_size_per_ready = 2048
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node.campaign(.None)?
+            // Persist vote.
+            let rd1 = ready_with_timeout(node)?
+            node_persist_entries(node, rd1)?
+            node.advance()
+            // Append empty entry.
+            let rd2 = ready_with_timeout(node)?
+            node_persist_entries(node, rd2)?
+            node.advance()
+            // Apply empty entry.
+            let rd3 = ready_with_timeout(node)?
+            assert rd3.committed_entries.len() == 1
+            node_persist_entries(node, rd3)?
+            node.advance()
+            let unit = std.bytes.of_str("a")
+            let blob: Vec<u8> = []
+            for _ in 0..1000 {
+                blob.push(unit[0])
+            }
+            for _ in 0..3 {
+                node.propose(blob.clone(), .None)?
+            }
+            // First the three proposals have to be appended.
+            let rd4 = ready_with_timeout(node)?
+            assert rd4.entries.len() == 3
+            node_persist_entries(node, rd4)?
+            node.advance()
+            // The 3 proposals commit in two batches.
+            let rd5 = ready_with_timeout(node)?
+            assert rd5.committed_entries.len() == 2
+            node_persist_entries(node, rd5)?
+            node.advance()
+            let rd6 = ready_with_timeout(node)?
+            assert rd6.committed_entries.len() == 1
+            node_persist_entries(node, rd6)?
+            node.advance()
+        }
+    }
+}
+
+// Port of TestNodeCommitPaginationAfterRestart: a storage whose Entries
+// ignores the size hint must not make the restarted node emit a HardState
+// with a regressing commit index. Reuses IgnoreSizeHintMemStorage from
+// rawnode_tests.blood (plans/node-api.md).
+test "NodeCommitPaginationAfterRestart: commit index does not regress" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let inner = storage_with_peers([1])?
+        inner.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(10) }))
+        // Go replaces s.ents with 10 entries indexed 1..10 directly.
+        let ents: Vec<raft.raftpb.Entry> = []
+        let size: u64 = 0
+        for i in 0..10 {
+            let ent = raft.raftpb.Entry {
+                term: .Some(1),
+                index: .Some(i + 1),
+                entry_type: .Some(.EntryNormal),
+                data: .Some(std.bytes.of_str("a")),
+            }
+            size += raft.raftpb.Entry.encode(ent).len()
+            ents.push(ent)
+        }
+        inner.ents = ents
+        let last_size = raft.raftpb.Entry.encode(inner.ents[9]).len()
+        let storage = IgnoreSizeHintMemStorage { inner: inner }
+        let config: Config<IgnoreSizeHintMemStorage> = Config {
+            id: 1,
+            election_tick: 10,
+            heartbeat_tick: 1,
+            storage: .Some(storage),
+            max_size_per_msg: size - last_size - 1,
+            max_inflight_msgs: 256,
+            random_seed: 5489,
+        }
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            let ready = ready_with_timeout(node)?
+            let empty = is_empty_hard_state(ready.hard_state)
+            let commit: u64 = if ready.hard_state is .Some(hs) { hs.commit ?? 0 } else { 0 }
+            assert empty || commit >= 10
+        }
+    }
+}
+
+// Port of TestNodeReadIndexToOldLeader: a MsgReadIndex sent to an old leader
+// is forwarded to the new leader without a term attached. Uses the shared
+// TestNetwork helpers from raft_test_network_tests.blood.
+test "NodeReadIndexToOldLeader: read index forwards to the new leader" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let network = network_new([.New, .New, .New], false)?
+        // Elect 1 as leader.
+        network_send_one(mut network, raft.raftpb.Message {
+            message_type: .Some(.MsgHup),
+            from_id: .Some(1),
+            to_id: .Some(1),
+        })?
+        let test_entries: Vec<raft.raftpb.Entry> = [raft.raftpb.Entry { data: .Some(std.bytes.of_str("testdata")) }]
+        // Send a read index request to follower 2; it forwards to leader 1
+        // with the term unset.
+        let node2 = network_take(mut network, 2)?
+        let _ = node2.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(2),
+            to_id: .Some(2),
+            entries: test_entries.clone(),
+        }))?
+        advance_test_messages(mut node2)?
+        let msgs2 = std.mem.take(mut node2.msgs)
+        network_put(mut network, 2, move node2)
+        assert msgs2.len() == 1
+        let expected2 = raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(2),
+            to_id: .Some(1),
+            entries: test_entries.clone(),
+        }
+        assert msgs2[0] == expected2
+        // Same for follower 3.
+        let node3 = network_take(mut network, 3)?
+        let _ = node3.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(3),
+            to_id: .Some(3),
+            entries: test_entries.clone(),
+        }))?
+        advance_test_messages(mut node3)?
+        let msgs3 = std.mem.take(mut node3.msgs)
+        network_put(mut network, 3, move node3)
+        assert msgs3.len() == 1
+        let expected3 = raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(3),
+            to_id: .Some(1),
+            entries: test_entries.clone(),
+        }
+        assert msgs3[0] == expected3
+        // Elect 3 as the new leader.
+        network_send_one(mut network, raft.raftpb.Message {
+            message_type: .Some(.MsgHup),
+            from_id: .Some(3),
+            to_id: .Some(3),
+        })?
+        // Node 1 (now a follower) steps the two captured messages and
+        // forwards them to the new leader 3, still without a term.
+        let node1 = network_take(mut network, 1)?
+        let _ = node1.step(.Some(msgs2[0].clone()))?
+        let _ = node1.step(.Some(msgs3[0].clone()))?
+        advance_test_messages(mut node1)?
+        let msgs1 = std.mem.take(mut node1.msgs)
+        network_put(mut network, 1, move node1)
+        assert msgs1.len() == 2
+        let expected1a = raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(2),
+            to_id: .Some(3),
+            entries: test_entries.clone(),
+        }
+        let expected1b = raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            from_id: .Some(3),
+            to_id: .Some(3),
+            entries: test_entries.clone(),
+        }
+        assert msgs1[0] == expected1a
+        assert msgs1[1] == expected1b
+    }
+}
+
+// Port of TestAppendPagination: with MaxSizePerMsg 2048, MsgApp messages
+// never exceed the limit but some exceed half of it. Go inspects messages
+// through a network msgHook; the port uses the InspectAppSizes hook added to
+// the shared TestNetwork (plans/node-api.md).
+test "NodeAppendPagination: MsgApp entries respect MaxSizePerMsg" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        // Go's newNetworkWithConfig applies the config function to every
+        // peer; build the 3-node network manually with MaxSizePerMsg 2048.
+        let network = TestNetwork { hook: .InspectAppSizes }
+        for id in 1..4 {
+            let storage = storage_with_peers([1, 2, 3])?
+            let config = test_config(id, storage)
+            config.max_size_per_msg = 2048
+            let node = Raft.new(config)?
+            network.peers.insert(id, .Node(node))
+        }
+        // Elect 1 as leader.
+        network_send_one(mut network, raft.raftpb.Message {
+            message_type: .Some(.MsgHup),
+            from_id: .Some(1),
+            to_id: .Some(1),
+        })?
+        // Partition node 1 while making the proposals so entries batch up.
+        network_isolate(mut network, 1)
+        let unit = std.bytes.of_str("a")
+        let blob: Vec<u8> = []
+        for _ in 0..1000 {
+            blob.push(unit[0])
+        }
+        for _ in 0..5 {
+            network_send_one(mut network, raft.raftpb.Message {
+                message_type: .Some(.MsgProp),
+                from_id: .Some(1),
+                to_id: .Some(1),
+                entries: [raft.raftpb.Entry { data: .Some(blob.clone()) }],
+            })?
+        }
+        network_recover(mut network)
+        // Tick the clock to wake everything back up and send the messages.
+        network_send_one(mut network, raft.raftpb.Message {
+            message_type: .Some(.MsgBeat),
+            from_id: .Some(1),
+            to_id: .Some(1),
+        })?
+        let seen_full: bool = false
+        for i in 0..network.app_sizes.len() {
+            let size = network.app_sizes[i]
+            assert size <= 2048
+            if size > 1024 {
+                seen_full = true
+            }
+        }
+        assert seen_full
+    }
+}
+
+// Port of TestCommitPaginationWithAsyncStorageWrites: with async storage
+// writes the application persists MsgStorageAppend entries and steps the
+// carry responses; MsgStorageApply responses gate further applies.
+test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let config = test_config(1, storage_with_peers([1])?)
+        config.max_committed_size_per_ready = 2048
+        config.async_storage_writes = true
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node.campaign(.None)?
+            // Persist vote: one MsgStorageAppend carrying the responses.
+            let rd1 = ready_with_timeout(node)?
+            assert rd1.messages.len() == 1
+            assert rd1.messages[0].message_type is .Some(.MsgStorageAppend)
+            node.persist(.None, rd1.messages[0].entries.clone(), .None)?
+            for i in 0..rd1.messages[0].responses.len() {
+                node.step(rd1.messages[0].responses[i].clone(), .None)?
+            }
+            // Append empty entry.
+            let rd2 = ready_with_timeout(node)?
+            assert rd2.messages.len() == 1
+            assert rd2.messages[0].message_type is .Some(.MsgStorageAppend)
+            node.persist(.None, rd2.messages[0].entries.clone(), .None)?
+            for i in 0..rd2.messages[0].responses.len() {
+                node.step(rd2.messages[0].responses[i].clone(), .None)?
+            }
+            // Apply empty entry: one append and one apply message.
+            let rd3 = ready_with_timeout(node)?
+            assert rd3.messages.len() == 2
+            for i in 0..rd3.messages.len() {
+                let m = rd3.messages[i]
+                if m.message_type is .Some(.MsgStorageAppend) {
+                    node.persist(.None, m.entries.clone(), .None)?
+                    for j in 0..m.responses.len() {
+                        node.step(m.responses[j].clone(), .None)?
+                    }
+                } else {
+                    assert m.message_type is .Some(.MsgStorageApply)
+                    assert m.entries.len() == 1
+                    assert m.responses.len() == 1
+                    node.step(m.responses[0].clone(), .None)?
+                }
+            }
+            let unit = std.bytes.of_str("a")
+            let blob: Vec<u8> = []
+            for _ in 0..1024 {
+                blob.push(unit[0])
+            }
+            // Propose first entry.
+            node.propose(blob.clone(), .None)?
+            let rd4 = ready_with_timeout(node)?
+            assert rd4.messages.len() == 1
+            assert rd4.messages[0].message_type is .Some(.MsgStorageAppend)
+            assert rd4.messages[0].entries.len() == 1
+            node.persist(.None, rd4.messages[0].entries.clone(), .None)?
+            for i in 0..rd4.messages[0].responses.len() {
+                node.step(rd4.messages[0].responses[i].clone(), .None)?
+            }
+            // Propose second entry; collect the apply response without
+            // stepping it yet.
+            node.propose(blob.clone(), .None)?
+            let rd5 = ready_with_timeout(node)?
+            assert rd5.messages.len() == 2
+            let apply_resps: Vec<raft.raftpb.Message> = []
+            for i in 0..rd5.messages.len() {
+                let m = rd5.messages[i]
+                if m.message_type is .Some(.MsgStorageAppend) {
+                    node.persist(.None, m.entries.clone(), .None)?
+                    for j in 0..m.responses.len() {
+                        node.step(m.responses[j].clone(), .None)?
+                    }
+                } else {
+                    assert m.message_type is .Some(.MsgStorageApply)
+                    assert m.entries.len() == 1
+                    assert m.responses.len() == 1
+                    apply_resps.push(m.responses[0].clone())
+                }
+            }
+            // Propose third entry; same shape.
+            node.propose(blob.clone(), .None)?
+            let rd6 = ready_with_timeout(node)?
+            assert rd6.messages.len() == 2
+            for i in 0..rd6.messages.len() {
+                let m = rd6.messages[i]
+                if m.message_type is .Some(.MsgStorageAppend) {
+                    node.persist(.None, m.entries.clone(), .None)?
+                    for j in 0..m.responses.len() {
+                        node.step(m.responses[j].clone(), .None)?
+                    }
+                } else {
+                    assert m.message_type is .Some(.MsgStorageApply)
+                    assert m.entries.len() == 1
+                    assert m.responses.len() == 1
+                    apply_resps.push(m.responses[0].clone())
+                }
+            }
+            // No further MsgStorageApply until the first apply is
+            // acknowledged (Go drains for 10ms).
+            let draining: bool = true
+            while draining {
+                let got = node_ready_or_none(node, 10_000_000)
+                match move got {
+                    .None => draining = false,
+                    .Some(ready) => {
+                        for i in 0..ready.messages.len() {
+                            assert !(ready.messages[i].message_type is .Some(.MsgStorageApply))
+                        }
+                    }
+                }
+            }
+            // Acknowledge the first apply; the third entry is now returned
+            // for application.
+            node.step(apply_resps[0].clone(), .None)?
+            let rd7 = ready_with_timeout(node)?
+            assert rd7.messages.len() == 1
+            assert rd7.messages[0].message_type is .Some(.MsgStorageApply)
+            assert rd7.messages[0].entries.len() == 1
+            apply_resps.push(rd7.messages[0].responses[0].clone())
+            // Acknowledge the remaining applies.
+            for i in 1..apply_resps.len() {
+                node.step(apply_resps[i].clone(), .None)?
+            }
+        }
+    }
+}

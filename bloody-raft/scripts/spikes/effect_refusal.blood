@@ -1,0 +1,5 @@
+namespace spikes.effect_refusal
+
+priv fn hidden_read(path: str) -> bool {
+    std.sys.Fs.exists(path)
+}

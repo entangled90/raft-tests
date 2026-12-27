@@ -1,0 +1,303 @@
+namespace raft
+
+priv fn is_local_msg(message_type: raft.raftpb.MessageType) -> bool {
+    match message_type {
+        .MsgHup | .MsgBeat | .MsgUnreachable | .MsgSnapStatus | .MsgCheckQuorum |
+        .MsgStorageAppend | .MsgStorageAppendResp | .MsgStorageApply | .MsgStorageApplyResp => true
+        _ => false
+    }
+}
+
+priv fn is_response_msg(message_type: raft.raftpb.MessageType) -> bool {
+    match message_type {
+        .MsgAppResp | .MsgVoteResp | .MsgHeartbeatResp | .MsgUnreachable | .MsgReadIndexResp |
+        .MsgPreVoteResp | .MsgStorageAppendResp | .MsgStorageApplyResp => true
+        _ => false
+    }
+}
+
+priv fn push_hex_byte(mut out: str, byte: u8) {
+    let hex = "0123456789abcdef"
+    out.push("\\x")
+    out.push(std.text.from_scalar(hex.byte((byte >> 4).to_u64()).to_u32()))
+    out.push(std.text.from_scalar(hex.byte((byte & 15).to_u64()).to_u32()))
+}
+
+priv fn push_quoted_byte(mut out: str, byte: u8) {
+    if byte == 34 {
+        out.push("\\\"")
+    } else if byte == 92 {
+        out.push("\\\\")
+    } else if byte >= 32 && byte <= 126 {
+        out.push_byte(byte)
+    } else {
+        match byte {
+            7 => out.push("\\a")
+            8 => out.push("\\b")
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            11 => out.push("\\v")
+            12 => out.push("\\f")
+            13 => out.push("\\r")
+            _ => push_hex_byte(mut out, byte)
+        }
+    }
+}
+
+priv fn quote_invalid_bytes(bytes: Vec<u8>) -> str {
+    let out = "\""
+    for byte in bytes {
+        push_quoted_byte(mut out, byte)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn quote_text(value: str) -> str {
+    let out = "\""
+    let index = 0
+    while index < value.len() {
+        let byte = value.byte(index)
+        if byte < 128 {
+            push_quoted_byte(mut out, byte)
+            index += 1
+        } else {
+            let decoded = std.text.decode_char(value, index)
+            let end = index + decoded.len
+            out.push(value[index..end].clone())
+            index = end
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn quote_entry_bytes(bytes: Vec<u8>) -> str {
+    let decoded = try {
+        (true, std.bytes.to_str(bytes.clone())?)
+    } catch {
+        std.Malformed { .. } => (false, "")
+    }
+    if !decoded.0 {
+        return quote_invalid_bytes(bytes)
+    }
+    quote_text(decoded.1)
+}
+
+priv fn describe_conf_change_v1(data: Vec<u8>) -> str {
+    try {
+        let decoded = raft.raftpb.ConfChange.decode(data, proto.Options.standard())?
+        let change = raft.raftpb.conf_change_v1_as_v2(decoded)
+        raft.raftpb.conf_changes_to_string(change.changes)
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+priv fn describe_conf_change_v2(data: Vec<u8>) -> str {
+    try {
+        let decoded = raft.raftpb.ConfChangeV2.decode(data, proto.Options.standard())?
+        raft.raftpb.conf_changes_to_string(decoded.changes)
+    } catch {
+        failure => std.text.show(failure)
+    }
+}
+
+priv fn describe_entry_with(entry: raft.raftpb.Entry, formatter: |Vec<u8>| -> str) -> str {
+    let formatted = match entry.entry_type ?? .EntryNormal {
+        .EntryNormal => formatter(entry.data.clone() ?? [])
+        .EntryConfChange => describe_conf_change_v1(entry.data.clone() ?? [])
+        .EntryConfChangeV2 => describe_conf_change_v2(entry.data.clone() ?? [])
+        .Unknown { .. } => ""
+    }
+    let term = entry.term ?? 0
+    let index = entry.index ?? 0
+    let entry_type = raft.raftpb.entry_type_string(entry.entry_type ?? .EntryNormal)
+    if formatted.is_empty() {
+        "$term/$index $entry_type"
+    } else {
+        "$term/$index $entry_type $formatted"
+    }
+}
+
+pub fn describe_entry(entry: raft.raftpb.Entry) -> str {
+    describe_entry_with(entry, |data: Vec<u8>| -> str { quote_entry_bytes(data) })
+}
+
+pub fn describe_entries(entries: Vec<raft.raftpb.Entry>) -> str {
+    let out = ""
+    for entry in entries {
+        out.push(describe_entry(entry))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn describe_target(id: u64) -> str {
+    if id == NONE {
+        return "None"
+    }
+    if id == LOCAL_APPEND_THREAD {
+        return "AppendThread"
+    }
+    if id == LOCAL_APPLY_THREAD {
+        return "ApplyThread"
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let started = false
+    let shift: u64 = 60
+    loop {
+        let digit = (id >> shift) & 15
+        if digit != 0 || started || shift == 0 {
+            out.push(std.text.from_scalar(digits.byte(digit).to_u32()))
+            started = true
+        }
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}
+
+pub fn describe_hard_state(state: raft.raftpb.HardState) -> str {
+    let term = state.term ?? 0
+    let vote = state.vote ?? 0
+    let commit = state.commit ?? 0
+    let out = "Term:$term"
+    if vote != 0 {
+        out.push(" Vote:$vote")
+    }
+    out.push(" Commit:$commit")
+    out
+}
+
+pub fn describe_soft_state(state: SoftState) -> str {
+    let lead = state.lead
+    let state_name = state_type_string(state.raft_state)
+    "Lead:$lead State:$state_name"
+}
+
+priv fn describe_ids(ids: Vec<u64>) -> str {
+    let out = "["
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        let id = ids[i]
+        out.push("$id")
+    }
+    out.push("]")
+    out
+}
+
+pub fn describe_conf_state(state: raft.raftpb.ConfState) -> str {
+    let voters = describe_ids(state.voters)
+    let outgoing = describe_ids(state.voters_outgoing)
+    let learners = describe_ids(state.learners)
+    let learners_next = describe_ids(state.learners_next)
+    let auto_leave = state.auto_leave ?? false
+    "Voters:$voters VotersOutgoing:$outgoing Learners:$learners LearnersNext:$learners_next AutoLeave:$auto_leave"
+}
+
+pub fn describe_snapshot(snapshot: raft.raftpb.Snapshot) -> str {
+    let normalized = raft.raftpb.ensure_snapshot(.Some(snapshot.clone()))
+    let metadata = normalized.metadata ?? raft.raftpb.SnapshotMetadata {}
+    let index = metadata.index ?? 0
+    let term = metadata.term ?? 0
+    let conf_state = describe_conf_state(metadata.conf_state ?? raft.raftpb.ConfState {})
+    "Index:$index Term:$term ConfState:$conf_state"
+}
+
+priv fn describe_message_indented(indent: str, message: raft.raftpb.Message) -> str {
+    let from = describe_target(message.from_id ?? NONE)
+    let to = describe_target(message.to_id ?? NONE)
+    let message_type = raft.raftpb.message_type_string(message.message_type ?? .MsgHup)
+    let term = message.term ?? 0
+    let log_term = message.log_term ?? 0
+    let index = message.index ?? 0
+    let out = "$indent$from->$to $message_type Term:$term Log:$log_term/$index"
+    if message.reject ?? false {
+        let hint = message.reject_hint ?? 0
+        out.push(" Rejected (Hint: $hint)")
+    }
+    let commit = message.commit ?? 0
+    if commit != 0 {
+        out.push(" Commit:$commit")
+    }
+    let vote = message.vote ?? 0
+    if vote != 0 {
+        out.push(" Vote:$vote")
+    }
+    if message.entries.len() == 1 {
+        let entry = describe_entry(message.entries[0].clone())
+        out.push(" Entries:[$entry]")
+    } else if message.entries.len() > 1 {
+        out.push(" Entries:[")
+        for entry in message.entries {
+            out.push("\n$indent  ")
+            out.push(describe_entry(entry))
+        }
+        out.push("\n$indent]")
+    }
+    if message.snapshot is .Some(snapshot) && !is_empty_snap(.Some(snapshot.clone())) {
+        let description = describe_snapshot(snapshot)
+        out.push("\n$indent  Snapshot: $description")
+    }
+    if !message.responses.is_empty() {
+        out.push(" Responses:[")
+        for response in message.responses {
+            let nested_indent = "$indent  "
+            out.push("\n")
+            out.push(describe_message_indented(nested_indent, response))
+        }
+        out.push("\n$indent]")
+    }
+    out
+}
+
+pub fn describe_message(message: raft.raftpb.Message) -> str {
+    describe_message_indented("", message)
+}
+
+pub fn describe_ready(ready: Ready) -> str {
+    let body = ""
+    if ready.soft_state is .Some(state) {
+        body.push(describe_soft_state(state))
+        body.push("\n")
+    }
+    if !is_empty_hard_state(ready.hard_state) {
+        let state = ready.hard_state.clone().unwrap_or(raft.raftpb.HardState {})
+        let description = describe_hard_state(state)
+        body.push("HardState $description\n")
+    }
+    if !ready.read_states.is_empty() {
+        body.push("ReadStates <non-deterministic pointer format>\n")
+    }
+    if !ready.entries.is_empty() {
+        body.push("Entries:\n")
+        body.push(describe_entries(ready.entries))
+    }
+    if !is_empty_snap(ready.snapshot) {
+        let snapshot = ready.snapshot.clone().unwrap_or(raft.raftpb.Snapshot {})
+        let description = describe_snapshot(snapshot)
+        body.push("Snapshot $description\n")
+    }
+    if !ready.committed_entries.is_empty() {
+        body.push("CommittedEntries:\n")
+        body.push(describe_entries(ready.committed_entries))
+    }
+    if !ready.messages.is_empty() {
+        body.push("Messages:\n")
+        for message in ready.messages {
+            body.push(describe_message(message))
+            body.push("\n")
+        }
+    }
+    if body.is_empty() {
+        return "<empty Ready>"
+    }
+    let must_sync = ready.must_sync
+    "Ready MustSync=$must_sync:\n$body"
+}

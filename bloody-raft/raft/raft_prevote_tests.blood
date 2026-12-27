@@ -1,0 +1,187 @@
+namespace raft
+
+priv fn prevote_network(check_quorum: bool, third_pre_vote: bool) -> TestNetwork fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    first.become_follower(1, NONE)?
+    second.become_follower(1, NONE)?
+    third.become_follower(1, NONE)?
+    first.pre_vote = true
+    second.pre_vote = true
+    third.pre_vote = third_pre_vote
+    first.check_quorum = check_quorum
+    second.check_quorum = check_quorum
+    third.check_quorum = check_quorum
+    network_new([.Node(first), .Node(second), .Node(third)], false)?
+}
+
+test "M6 core node with smaller term can complete election" {
+    let network = prevote_network(false, true)?
+    network_cut(mut network, 1, 3)
+    network_cut(mut network, 2, 3)
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    network_send_one(mut network, hup_message(3))?
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 1)?.term == 3
+    assert network_node(network, 2)?.term == 3
+    assert network_node(network, 3)?.term == 1
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 2)?.state is .StateLeader
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    network_recover(mut network)
+    network_cut(mut network, 2, 1)
+    network_cut(mut network, 2, 3)
+    network_send_one(mut network, hup_message(3))?
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.state is .StateLeader || network_node(network, 3)?.state is .StateLeader
+}
+
+test "M6 core pre-vote with split vote" {
+    let network = prevote_network(false, true)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 1)
+    network_send(mut network, [hup_message(2), hup_message(3)])?
+    assert network_node(network, 2)?.term == 3
+    assert network_node(network, 3)?.term == 3
+    assert network_node(network, 2)?.state is .StateCandidate
+    assert network_node(network, 3)?.state is .StateCandidate
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 2)?.term == 4
+    assert network_node(network, 3)?.term == 4
+    assert network_node(network, 2)?.state is .StateLeader
+    assert network_node(network, 3)?.state is .StateFollower
+}
+
+test "M6 core pre-vote with check quorum" {
+    let network = prevote_network(true, true)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 1)
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateFollower
+    network_send_one(mut network, hup_message(3))?
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 2)?.state is .StateLeader || network_node(network, 3)?.state is .StateFollower
+}
+
+test "M6 core learner cannot campaign" {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1] })?
+    let _ = first.apply_conf_change(membership_change(.ConfChangeAddLearnerNode, 2))?
+    let _ = second.apply_conf_change(membership_change(.ConfChangeAddLearnerNode, 2))?
+    let network = network_new([.Node(first), .Node(second)], false)?
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 2)?.is_learner
+    assert network_node(network, 2)?.state is .StateFollower
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 1)?.lead == 1
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(2), message_type: .Some(.MsgTimeoutNow),
+    })?
+    assert network_node(network, 2)?.state is .StateFollower
+}
+
+priv fn prevote_migration_cluster() -> TestNetwork fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let network = prevote_network(false, false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    network_send_one(mut network, hup_message(3))?
+    network_send_one(mut network, hup_message(3))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateCandidate
+    assert network_node(network, 1)?.term == 2
+    assert network_node(network, 2)?.term == 2
+    assert network_node(network, 3)?.term == 4
+    let third = network_take(mut network, 3)?
+    third.pre_vote = true
+    network_put(mut network, 3, move third)
+    network_recover(mut network)
+    network
+}
+
+test "M6 core pre-vote migration can complete election" {
+    let network = prevote_migration_cluster()?
+    network_isolate(mut network, 1)
+    network_send_one(mut network, hup_message(3))?
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    network_send_one(mut network, hup_message(3))?
+    network_send_one(mut network, hup_message(2))?
+    assert network_node(network, 2)?.state is .StateLeader || network_node(network, 3)?.state is .StateFollower
+}
+
+test "M6 core pre-vote migration frees stuck pre-candidate" {
+    let network = prevote_migration_cluster()?
+    network_send_one(mut network, hup_message(3))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    network_send_one(mut network, hup_message(3))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    let term = network_node(network, 1)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(3), message_type: .Some(.MsgHeartbeat), term: .Some(term),
+    })?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 1)?.term == network_node(network, 3)?.term
+}
+
+priv fn conf_change_before_campaign(v2: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    let change = raft.raftpb.ConfChange {
+        change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(2),
+    }
+    let entry = if v2 {
+        raft.raftpb.Entry {
+            entry_type: .Some(.EntryConfChangeV2),
+            data: .Some(raft.raftpb.ConfChangeV2.encode(raft.raftpb.conf_change_v1_as_v2(change))),
+        }
+    } else {
+        raft.raftpb.Entry {
+            entry_type: .Some(.EntryConfChange), data: .Some(raft.raftpb.ConfChange.encode(change)),
+        }
+    }
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp), entries: [entry],
+    })?
+    let timeout = network_node(network, 2)?.randomized_election_timeout
+    network_tick_node(mut network, 2, timeout)?
+    assert network_node(network, 2)?.state is .StateFollower
+    network_send_one(mut network, transfer_message(2, 1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    let timeout = network_node(network, 1)?.election_timeout
+    network_tick_node(mut network, 1, timeout)?
+    let second = network_take(mut network, 2)?
+    let _ = next_test_entries(mut second)?
+    network_put(mut network, 2, move second)
+    network_send_one(mut network, transfer_message(2, 1))?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 2)?.state is .StateLeader
+    let first = network_take(mut network, 1)?
+    let _ = next_test_entries(mut first)?
+    network_put(mut network, 1, move first)
+    let timeout = network_node(network, 1)?.randomized_election_timeout
+    network_tick_node(mut network, 1, timeout)?
+    assert network_node(network, 1)?.state is .StateCandidate
+}
+
+test "M6 core conf change check before campaign" {
+    conf_change_before_campaign(false)?
+}
+
+test "M6 core conf change v2 check before campaign" {
+    conf_change_before_campaign(true)?
+}

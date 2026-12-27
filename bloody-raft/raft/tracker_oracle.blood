@@ -1,0 +1,494 @@
+namespace raft.tracker_oracle
+
+@derive(Copy, Eq)
+pub enum TrackerOracleError {
+    UnknownScenario
+}
+
+impl std.Show for TrackerOracleError {
+    fn show(value: Self, mut out: str) {
+        match value {
+            .UnknownScenario => out.push("unknown scenario; expected core or seeded")
+        }
+    }
+}
+
+priv fn error_name(error: raft.tracker.TrackerError) -> str {
+    match error {
+        .InflightsFull => "InflightsFull"
+        .UnhandledState { .. } => "UnhandledState"
+        .UnexpectedState => "UnexpectedState"
+        .InvalidStateType { .. } => "InvalidStateType"
+    }
+}
+
+priv fn emit(mut out: str, ordinal: u64, kind: str, error: str, state: str) {
+    out.push("op=$ordinal kind=$kind error=$error\n")
+    out.push(state)
+    out.push("\n")
+}
+
+priv fn vec_string(values: Vec<u64>) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let value = values[i]
+        out.push("$value")
+    }
+    out.push("]")
+    out
+}
+
+priv fn option_vec_string(values: Option<Vec<u64>>) -> str {
+    if values is .Some(items) {
+        let items = vec_string(items)
+        "Some($items)"
+    } else {
+        "None"
+    }
+}
+
+priv fn conf_state_canonical(state: raft.raftpb.ConfState) -> str {
+    let voters = vec_string(state.voters)
+    let outgoing = vec_string(state.voters_outgoing)
+    let learners = vec_string(state.learners)
+    let learners_next = vec_string(state.learners_next)
+    let auto_leave = if state.auto_leave is .Some(value) {
+        "Some($value)"
+    } else {
+        "None"
+    }
+    "conf_state=voters=$voters voters_outgoing=$outgoing learners=$learners learners_next=$learners_next auto_leave=$auto_leave"
+}
+
+priv fn tally_canonical(tally: raft.tracker.VoteTally) -> str {
+    let result = std.text.show(tally.result)
+    "tally=granted=${tally.granted} rejected=${tally.rejected} result=$result"
+}
+
+priv fn make_set(ids: Vec<u64>) -> Set<u64> {
+    let values: Set<u64> = Set.new()
+    for id in ids {
+        values.insert(id)
+    }
+    values
+}
+
+priv fn make_joint(first_ids: Vec<u64>, second_ids: Vec<u64>) -> raft.quorum.JointConfig {
+    raft.quorum.JointConfig {
+        first: raft.quorum.MajorityConfig.new(first_ids),
+        second: raft.quorum.MajorityConfig.new(second_ids),
+    }
+}
+
+priv fn add_progress(mut tracker: raft.tracker.ProgressTracker, id: u64, match_index: u64, learner: bool, active: bool) {
+    let progress = raft.tracker.Progress.new(
+        match_index,
+        match_index + 1,
+        move raft.tracker.Inflights.new(tracker.max_inflight, tracker.max_inflight_bytes),
+    )
+    progress.recent_active = active
+    progress.is_learner = learner
+    tracker.progress.insert(id, progress)
+}
+
+priv fn core_scenario() -> str {
+    let out = "schema=bloody-raft-m3-v1\nscenario=core\nseed=0\n"
+    let ordinal: u64 = 0
+
+    let inflights = raft.tracker.Inflights.new(3, 100)
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.new", "", raft.tracker.inflights_canonical(inflights))
+    let error = try {
+        inflights.add(1, 60)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.add", error, raft.tracker.inflights_canonical(inflights))
+    let error = try {
+        inflights.add(2, 50)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.add", error, raft.tracker.inflights_canonical(inflights))
+    let error = try {
+        inflights.add(3, 1)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.add_full", error, raft.tracker.inflights_canonical(inflights))
+    inflights.free_le(1)
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.free_le", "", raft.tracker.inflights_canonical(inflights))
+    let error = try {
+        inflights.add(3, 20)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.add_wrapped", error, raft.tracker.inflights_canonical(inflights))
+    inflights.free_le(99)
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.free_all", "", raft.tracker.inflights_canonical(inflights))
+    let error = try {
+        inflights.add(4, 10)?
+        ""
+    } catch { failure => error_name(failure) }
+    let cloned = inflights.clone()
+    inflights.free_le(4)
+    let original_state = raft.tracker.inflights_canonical(inflights)
+    let clone_state = raft.tracker.inflights_canonical(cloned)
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.clone", error, "original=[$original_state] clone=[$clone_state]")
+    inflights.reset()
+    ordinal += 1
+    emit(mut out, ordinal, "inflights.reset", "", raft.tracker.inflights_canonical(inflights))
+
+    let progress = raft.tracker.Progress.new(1, 2, move raft.tracker.Inflights.new(2, 0))
+    ordinal += 1
+    emit(mut out, ordinal, "progress.new", "", raft.tracker.progress_canonical(progress))
+    let error = try {
+        progress.sent_entries(2, 20)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "progress.probe_sent", error, raft.tracker.progress_canonical(progress))
+    let updated = progress.maybe_update(3)
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.maybe_update", "", "$state updated=$updated")
+    progress.become_replicate()
+    ordinal += 1
+    emit(mut out, ordinal, "progress.become_replicate", "", raft.tracker.progress_canonical(progress))
+    let error = try {
+        progress.sent_entries(2, 50)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "progress.replicate_sent", error, raft.tracker.progress_canonical(progress))
+    let can_bump = progress.can_bump_commit(5)
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.can_bump_commit", "", "$state can_bump=$can_bump")
+    progress.sent_commit(4)
+    let can_bump = progress.can_bump_commit(5)
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.sent_commit", "", "$state can_bump=$can_bump")
+    let decremented = progress.maybe_decr_to(5, 2)
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.replicate_decr", "", "$state decremented=$decremented")
+    progress.become_snapshot(10)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.become_snapshot", "", raft.tracker.progress_canonical(progress))
+    let error = try {
+        progress.sent_entries(1, 1)?
+        ""
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "progress.snapshot_sent", error, raft.tracker.progress_canonical(progress))
+    progress.become_probe()
+    ordinal += 1
+    emit(mut out, ordinal, "progress.snapshot_become_probe", "", raft.tracker.progress_canonical(progress))
+    let decremented = progress.maybe_decr_to(10, 2)
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.probe_decr", "", "$state decremented=$decremented")
+    progress.is_learner = true
+    progress.recent_active = false
+    let text = try {
+        progress.string()?
+    } catch { failure => error_name(failure) }
+    let state = raft.tracker.progress_canonical(progress)
+    ordinal += 1
+    emit(mut out, ordinal, "progress.string", "", "$state string=[$text]")
+    let unknown = raft.tracker.state_from_number(99)
+    let error = try {
+        let text = raft.tracker.state_string(unknown)?
+        text
+    } catch { failure => error_name(failure) }
+    ordinal += 1
+    emit(mut out, ordinal, "progress.invalid_state", error, "state=99")
+
+    let tracker = raft.tracker.make_progress_tracker(17, 1024)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.new", "", raft.tracker.tracker_canonical(tracker))
+    tracker.config = raft.tracker.Config {
+        voters: make_joint([1, 2, 3], [2, 3, 4]),
+        auto_leave: true,
+        learners: .Some(make_set([5])),
+        learners_next: .Some(make_set([6])),
+    }
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.configure", "", raft.tracker.tracker_canonical(tracker))
+    let conf_state = conf_state_canonical(tracker.conf_state())
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.conf_state", "", "$conf_state $state")
+    add_progress(mut tracker, 3, 30, false, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.add_3", "", raft.tracker.tracker_canonical(tracker))
+    add_progress(mut tracker, 1, 10, false, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.add_1", "", raft.tracker.tracker_canonical(tracker))
+    add_progress(mut tracker, 2, 20, false, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.add_2", "", raft.tracker.tracker_canonical(tracker))
+    add_progress(mut tracker, 4, 40, false, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.add_4", "", raft.tracker.tracker_canonical(tracker))
+    add_progress(mut tracker, 5, 50, true, false)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.add_learner", "", raft.tracker.tracker_canonical(tracker))
+    let committed = tracker.committed()
+    let active = tracker.quorum_active()
+    let singleton = tracker.is_singleton()
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.views", "", "$state committed=$committed quorum_active=$active is_singleton=$singleton")
+    let voters = vec_string(tracker.voter_nodes())
+    let learners = option_vec_string(tracker.learner_nodes())
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.nodes", "", "$state voter_nodes=$voters learner_nodes=$learners")
+    let visited: Vec<u64> = []
+    tracker.visit(|id: u64, _progress: view raft.tracker.Progress| -> () {
+        visited.push(id)
+    })
+    let visited = vec_string(visited)
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.visit", "", "$state visited=$visited")
+    let modified = tracker.modify(2, |mut progress: raft.tracker.Progress| -> () {
+        progress.r#match = 25
+    })
+    let committed = tracker.committed()
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.modify", "", "$state modified=$modified committed=$committed")
+
+    tracker.record_vote(1, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_1_grant", "", raft.tracker.tracker_canonical(tracker))
+    tracker.record_vote(1, false)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_1_first_wins", "", raft.tracker.tracker_canonical(tracker))
+    tracker.record_vote(2, false)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_2_reject", "", raft.tracker.tracker_canonical(tracker))
+    tracker.record_vote(3, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_3_grant", "", raft.tracker.tracker_canonical(tracker))
+    tracker.record_vote(5, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_learner", "", raft.tracker.tracker_canonical(tracker))
+    tracker.record_vote(99, true)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.vote_removed", "", raft.tracker.tracker_canonical(tracker))
+    let tally = tally_canonical(tracker.tally_votes())
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.tally", "", "$state $tally")
+    tracker.reset_votes()
+    let tally = tally_canonical(tracker.tally_votes())
+    let state = raft.tracker.tracker_canonical(tracker)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.reset_votes", "", "$state $tally")
+    let cloned = tracker.config.clone_config()
+    let clone_state = raft.tracker.config_canonical(cloned)
+    let original_state = raft.tracker.config_canonical(tracker.config)
+    ordinal += 1
+    emit(mut out, ordinal, "tracker.config_clone", "", "original=[$original_state] clone=[$clone_state]")
+    out
+}
+
+priv fn seeded_inflights(mut out: str, mut random: u64, mut ordinal: u64) {
+    let inflights = raft.tracker.Inflights.new(5, 250)
+    let next_index: u64 = 1
+    for step in 0..64 {
+        let operation = raft.deterministic.next(mut random) % 10
+        let error = ""
+        let kind = "inflights.add"
+        if operation < 6 {
+            let bytes = raft.deterministic.next(mut random) % 80
+            let result = try {
+                inflights.add(next_index, bytes)?
+                ""
+            } catch { failure => error_name(failure) }
+            error = result
+            if error == "" {
+                next_index += 1
+            }
+        } else if operation < 9 {
+            kind = "inflights.free_le"
+            let to = if next_index == 0 { 0 } else { raft.deterministic.next(mut random) % next_index }
+            inflights.free_le(to)
+        } else {
+            kind = "inflights.reset"
+            inflights.reset()
+        }
+        ordinal += 1
+        let state = raft.tracker.inflights_canonical(inflights)
+        emit(mut out, ordinal, kind, error, "$state step=$step")
+    }
+}
+
+priv fn seeded_progress(mut out: str, mut random: u64, mut ordinal: u64) {
+    let progress = raft.tracker.Progress.new(0, 1, move raft.tracker.Inflights.new(3, 100))
+    for step in 0..64 {
+        let operation = raft.deterministic.next(mut random) % 10
+        let error = ""
+        let kind = "progress.maybe_update"
+        let detail = ""
+        if operation == 0 {
+            let index = progress.r#match + raft.deterministic.next(mut random) % 6
+            let updated = progress.maybe_update(index)
+            detail = "updated=$updated"
+        } else if operation == 1 {
+            kind = "progress.maybe_decr_to"
+            let rejected = progress.next.wrapping_sub(1)
+            let hint = raft.deterministic.next(mut random) % 6
+            let updated = progress.maybe_decr_to(rejected, hint)
+            detail = "updated=$updated"
+        } else if operation == 2 {
+            kind = "progress.become_probe"
+            progress.become_probe()
+        } else if operation == 3 {
+            kind = "progress.become_replicate"
+            progress.become_replicate()
+        } else if operation == 4 {
+            kind = "progress.become_snapshot"
+            let snapshot = progress.next + raft.deterministic.next(mut random) % 6
+            progress.become_snapshot(snapshot)
+        } else if operation < 7 {
+            kind = "progress.sent_entries"
+            let entries = raft.deterministic.next(mut random) % 4
+            let bytes = raft.deterministic.next(mut random) % 60
+            let result = try {
+                progress.sent_entries(entries, bytes)?
+                ""
+            } catch { failure => error_name(failure) }
+            error = result
+        } else if operation == 7 {
+            kind = "progress.sent_commit"
+            let commit = raft.deterministic.next(mut random) % 20
+            progress.sent_commit(commit)
+        } else if operation == 8 {
+            kind = "progress.can_bump_commit"
+            let index = raft.deterministic.next(mut random) % 20
+            let can_bump = progress.can_bump_commit(index)
+            detail = "can_bump=$can_bump"
+        } else {
+            kind = "progress.reset_state"
+            let state = raft.tracker.state_from_number(raft.deterministic.next(mut random) % 3)
+            progress.reset_state(state)
+        }
+        ordinal += 1
+        let state = raft.tracker.progress_canonical(progress)
+        emit(mut out, ordinal, kind, error, "$state step=$step $detail")
+    }
+}
+
+priv fn seeded_tracker(mut out: str, mut random: u64, mut ordinal: u64) {
+    let tracker = raft.tracker.make_progress_tracker(7, 128)
+    tracker.config = raft.tracker.Config {
+        voters: make_joint([1, 2, 3], [2, 3, 4]),
+        auto_leave: true,
+        learners: .Some(make_set([5])),
+        learners_next: .Some(make_set([6])),
+    }
+    for id in 1..6 {
+        add_progress(mut tracker, id, id * 10, id == 5, true)
+    }
+    for step in 0..64 {
+        let operation = raft.deterministic.next(mut random) % 10
+        let kind = "tracker.record_vote"
+        let detail = ""
+        if operation < 4 {
+            let id = 1 + raft.deterministic.next(mut random) % 6
+            let vote = raft.deterministic.next(mut random) % 2 == 1
+            tracker.record_vote(id, vote)
+            detail = "id=$id vote=$vote"
+        } else if operation == 4 {
+            kind = "tracker.modify"
+            let id = 1 + raft.deterministic.next(mut random) % 5
+            let match_index = raft.deterministic.next(mut random) % 50
+            let active = raft.deterministic.next(mut random) % 2 == 1
+            let modified = tracker.modify(id, |mut progress: raft.tracker.Progress| -> () {
+                progress.r#match = match_index
+                progress.next = match_index + 1
+                progress.recent_active = active
+            })
+            detail = "id=$id match=$match_index active=$active modified=$modified"
+        } else if operation == 5 {
+            kind = "tracker.committed"
+            let committed = tracker.committed()
+            detail = "committed=$committed"
+        } else if operation == 6 {
+            kind = "tracker.quorum_active"
+            let active = tracker.quorum_active()
+            detail = "quorum_active=$active"
+        } else if operation == 7 {
+            kind = "tracker.tally"
+            let tally = tally_canonical(tracker.tally_votes())
+            detail = tally
+        } else if operation == 8 {
+            kind = "tracker.conf_state"
+            detail = conf_state_canonical(tracker.conf_state())
+        } else {
+            kind = "tracker.reset_votes"
+            tracker.reset_votes()
+        }
+        ordinal += 1
+        let state = raft.tracker.tracker_canonical(tracker)
+        emit(mut out, ordinal, kind, "", "$state step=$step $detail")
+    }
+}
+
+priv fn seeded_scenario() -> str {
+    let out = "schema=bloody-raft-m3-v1\nscenario=seeded\nseed=5489\n"
+    let random: u64 = 5489
+    let ordinal: u64 = 0
+    seeded_inflights(mut out, mut random, mut ordinal)
+    seeded_progress(mut out, mut random, mut ordinal)
+    seeded_tracker(mut out, mut random, mut ordinal)
+    out
+}
+
+pub fn run_scenario(scenario: str) -> str fails { TrackerOracleError } {
+    if scenario == "core" {
+        core_scenario()
+    } else if scenario == "seeded" {
+        seeded_scenario()
+    } else {
+        fail .UnknownScenario
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-tracker-oracle core|seeded")
+        return 2u8
+    }
+    let output = try {
+        run_scenario(args[0].clone())?
+    } catch {
+        error => {
+            let message = std.text.show(error)
+            std.sys.Stdio.eprintln("blood-tracker-oracle: $message")
+            return 1u8
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-tracker-oracle: I/O failure")
+            1u8
+        }
+    }
+}

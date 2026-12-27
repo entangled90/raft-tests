@@ -1,0 +1,202 @@
+namespace raft
+
+priv fn new_slice_log() -> RaftLog<MemoryStorage> fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(100, 0))?
+    storage.append(test_term_range(101, 101, 150))?
+    let log = RaftLog.new(move storage)?
+    log.append(test_term_range(150, 150, 200))?
+    log
+}
+
+test "raft log term matches every upstream compacted stable unstable and unavailable case" {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(100, 1))?
+    let log = RaftLog.new(move storage)?
+    log.append(test_term_range(101, 1, 100))?
+    let cases: Vec<(u64, u64, Option<LogError>)> = [
+        (99, 0, .Some(.Compacted)),
+        (100, 1, .None),
+        (150, 50, .None),
+        (199, 99, .None),
+        (200, 0, .Some(.Unavailable)),
+    ]
+    for case in cases {
+        let outcome: (u64, Option<LogError>) = try {
+            let term = log.term(case.0)?
+            (term, .None)
+        } catch { error => (0, .Some(error)) }
+        assert outcome.0 == case.1
+        assert outcome.1 == case.2
+    }
+}
+
+test "raft log term with unstable snapshot matches every upstream gap case" {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(100, 1))?
+    let log = RaftLog.new(move storage)?
+    log.restore(test_snapshot(105, 1))
+    let cases: Vec<(u64, u64, Option<LogError>)> = [
+        (100, 0, .Some(.Compacted)),
+        (101, 0, .Some(.Compacted)),
+        (104, 0, .Some(.Compacted)),
+        (105, 1, .None),
+        (106, 0, .Some(.Unavailable)),
+    ]
+    for case in cases {
+        let outcome: (u64, Option<LogError>) = try {
+            let term = log.term(case.0)?
+            (term, .None)
+        } catch { error => (0, .Some(error)) }
+        assert outcome.0 == case.1
+        assert outcome.1 == case.2
+    }
+}
+
+priv fn new_bounds_log() -> RaftLog<MemoryStorage> fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(100, 0))?
+    let log = RaftLog.new(move storage)?
+    log.append(test_term_range(101, 101, 201))?
+    log
+}
+
+priv fn assert_log_bounds(log: RaftLog<MemoryStorage>, lo: u64, hi: u64, expected: Option<LogError>) {
+    let error: Option<LogError> = try {
+        log.must_check_out_of_bounds(lo, hi)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert error == expected
+}
+
+test "raft log out of bounds matches every upstream compacted empty and invalid range" {
+    let log = new_bounds_log()?
+    assert_log_bounds(log, 99, 102, .Some(.Compacted))
+    assert_log_bounds(log, 100, 102, .Some(.Compacted))
+    assert_log_bounds(log, 101, 101, .None)
+    assert_log_bounds(log, 151, 151, .None)
+    assert_log_bounds(log, 200, 200, .None)
+    assert_log_bounds(log, 201, 201, .None)
+    assert_log_bounds(log, 201, 202, .Some(.SliceOutOfBounds { lo: 201, hi: 202, first: 101, last: 200 }))
+    assert_log_bounds(log, 202, 202, .Some(.SliceOutOfBounds { lo: 202, hi: 202, first: 101, last: 200 }))
+}
+
+priv fn assert_log_slice(log: RaftLog<MemoryStorage>, lo: u64, hi: u64, limit: u64, expected: Vec<raft.raftpb.Entry>, expected_error: Option<LogError>) {
+    let outcome: (Vec<raft.raftpb.Entry>, Option<LogError>) = try {
+        let entries = log.slice(lo, hi, limit)?
+        (entries, .None)
+    } catch { error => ([], .Some(error)) }
+    assert outcome.1 == expected_error
+    if expected_error is .None {
+        assert_test_entries(outcome.0, expected)
+    }
+}
+
+test "raft log slice matches every upstream range and protobuf size limit case" {
+    let log = new_slice_log()?
+    let half_entry = raft.raftpb.Entry {
+        index: .Some(150),
+        term: .Some(150),
+        entry_type: .Some(.EntryNormal),
+    }
+    let size = entry_encoding_size(half_entry)
+    assert_log_slice(log, 99, 101, std.u64.MAX, [], .Some(.Compacted))
+    assert_log_slice(log, 100, 101, std.u64.MAX, [], .Some(.Compacted))
+    assert_log_slice(log, 150, 149, std.u64.MAX, [], .Some(.InvalidSlice { lo: 150, hi: 149 }))
+    assert_log_slice(log, 200, 201, std.u64.MAX, [], .Some(.SliceOutOfBounds { lo: 200, hi: 201, first: 101, last: 199 }))
+
+    assert_log_slice(log, 101, 101, std.u64.MAX, [], .None)
+    assert_log_slice(log, 101, 149, std.u64.MAX, test_term_range(101, 101, 149), .None)
+    assert_log_slice(log, 101, 150, std.u64.MAX, test_term_range(101, 101, 150), .None)
+    assert_log_slice(log, 101, 151, std.u64.MAX, test_term_range(101, 101, 151), .None)
+    assert_log_slice(log, 101, 200, std.u64.MAX, test_term_range(101, 101, 200), .None)
+    assert_log_slice(log, 149, 150, std.u64.MAX, test_term_range(149, 149, 150), .None)
+    assert_log_slice(log, 149, 151, std.u64.MAX, test_term_range(149, 149, 151), .None)
+    assert_log_slice(log, 149, 200, std.u64.MAX, test_term_range(149, 149, 200), .None)
+    assert_log_slice(log, 150, 151, std.u64.MAX, test_term_range(150, 150, 151), .None)
+    assert_log_slice(log, 150, 200, std.u64.MAX, test_term_range(150, 150, 200), .None)
+    assert_log_slice(log, 199, 200, std.u64.MAX, test_term_range(199, 199, 200), .None)
+
+    assert_log_slice(log, 101, 200, 0, test_term_range(101, 101, 102), .None)
+    assert_log_slice(log, 149, 151, 0, test_term_range(149, 149, 150), .None)
+    assert_log_slice(log, 150, 200, 0, test_term_range(150, 150, 151), .None)
+    assert_log_slice(log, 151, 200, 0, test_term_range(151, 151, 152), .None)
+    assert_log_slice(log, 101, 200, size - 1, test_term_range(101, 101, 102), .None)
+    assert_log_slice(log, 149, 151, size - 1, test_term_range(149, 149, 150), .None)
+    assert_log_slice(log, 150, 200, size - 1, test_term_range(150, 150, 151), .None)
+    assert_log_slice(log, 101, 200, size, test_term_range(101, 101, 102), .None)
+    assert_log_slice(log, 149, 151, size, test_term_range(149, 149, 150), .None)
+    assert_log_slice(log, 150, 200, size, test_term_range(150, 150, 151), .None)
+    assert_log_slice(log, 101, 200, size + 1, test_term_range(101, 101, 102), .None)
+    assert_log_slice(log, 149, 151, size + 1, test_term_range(149, 149, 150), .None)
+    assert_log_slice(log, 150, 200, size + 1, test_term_range(150, 150, 151), .None)
+    assert_log_slice(log, 101, 200, size * 2, test_term_range(101, 101, 103), .None)
+    assert_log_slice(log, 148, 151, size * 2, test_term_range(148, 148, 150), .None)
+    assert_log_slice(log, 149, 151, size * 2, test_term_range(149, 149, 151), .None)
+    assert_log_slice(log, 150, 200, size * 2, test_term_range(150, 150, 152), .None)
+    assert_log_slice(log, 148, 151, size * 3 - 1, test_term_range(148, 148, 150), .None)
+    assert_log_slice(log, 149, 152, size * 3, test_term_range(149, 149, 152), .None)
+}
+
+priv fn new_scan_log() -> RaftLog<MemoryStorage> fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(47, 0))?
+    storage.append(test_term_range(48, 48, 57))?
+    let log = RaftLog.new(move storage)?
+    log.append(test_term_range(57, 57, 67))?
+    log
+}
+
+test "raft log scan matches slice for every upstream page size and range" {
+    let log = new_scan_log()?
+    let entry_size = ents_size(test_term_range(57, 57, 58))
+    let page_sizes: Vec<u64> = [0, 1, 10, 100, entry_size, entry_size + 1]
+    for page_size in page_sizes {
+        for lo in 48..67 {
+            for hi in lo..=67 {
+                let got: Vec<raft.raftpb.Entry> = []
+                log.scan<MemoryStorage, LogError>(lo, hi, page_size, |entries: Vec<raft.raftpb.Entry>| -> () {
+                    assert entries.len() == 1 || ents_size(entries) <= page_size
+                    for entry in entries {
+                        got.push(entry.clone())
+                    }
+                })?
+                assert_test_entries(got, log.slice(lo, hi, std.u64.MAX)?)
+            }
+        }
+    }
+}
+
+test "raft log scan propagates callback failure and fills eligible pages" {
+    let log = new_scan_log()?
+    let entry_size = ents_size(test_term_range(57, 57, 58))
+    let iterations: u64 = 0
+    let stopped: Option<LogError> = try {
+        log.scan<MemoryStorage, LogError>(48, 57, 0, |_entries: Vec<raft.raftpb.Entry>| -> () {
+            iterations += 1
+            if iterations == 2 {
+                fail LogError.UnexpectedStorage
+            }
+        })?
+        .None
+    } catch { error => .Some(error) }
+    assert stopped == .Some(.UnexpectedStorage)
+    assert iterations == 2
+
+    let calls: u64 = 0
+    log.scan<MemoryStorage, LogError>(48, 58, entry_size * 2, |entries: Vec<raft.raftpb.Entry>| -> () {
+        calls += 1
+        assert entries.len() == 2
+        assert ents_size(entries) == entry_size * 2
+    })?
+    assert calls == 5
+}
+
+test "raft log entries beyond last are empty and string includes progress markers" {
+    let log = new_slice_log()?
+    assert_test_entries(log.entries(200, std.u64.MAX)?, [])
+    let text = log.string()
+    assert text.contains("unstable.offset=150")
+    assert text.contains("unstable.offsetInProgress=150")
+    assert text.contains("len(unstable.Entries)=50")
+}

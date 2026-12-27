@@ -1,0 +1,2 @@
+vote cfg=(1 votes=(y)
+----

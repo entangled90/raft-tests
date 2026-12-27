@@ -1,0 +1,24 @@
+schema=bloody-raft-m7-differential-v1
+scenario=async
+seed=5489
+peers=1
+async=true
+advance -
+campaign
+ready vote
+persist-message vote 0
+step-response vote 0 0 -
+ready leader
+persist-message leader 0
+step-response leader 0 1 stable
+ready gated
+step-response leader 0 0 -
+ready commit
+persist-message commit 0
+apply-message commit 1
+step-response commit 1 0 apply
+step-saved apply
+step-saved stable
+ready final
+advance commit
+step-apply 1 2

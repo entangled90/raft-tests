@@ -1,0 +1,1653 @@
+namespace raft
+
+pub const NONE: u64 = 0
+pub const LOCAL_APPEND_THREAD: u64 = std.u64.MAX
+pub const LOCAL_APPLY_THREAD: u64 = std.u64.MAX - 1
+
+@derive(Copy, Eq)
+pub enum StateType {
+    StateFollower
+    StateCandidate
+    StateLeader
+    StatePreCandidate
+    Unknown { value: u64 }
+}
+
+pub fn state_type_number(state: StateType) -> u64 {
+    match state {
+        .StateFollower => 0
+        .StateCandidate => 1
+        .StateLeader => 2
+        .StatePreCandidate => 3
+        .Unknown { value } => value
+    }
+}
+
+pub fn state_type_string(state: StateType) -> str {
+    match state {
+        .StateFollower => "StateFollower"
+        .StateCandidate => "StateCandidate"
+        .StateLeader => "StateLeader"
+        .StatePreCandidate => "StatePreCandidate"
+        .Unknown { value } => std.text.show(value)
+    }
+}
+
+impl std.Show for StateType {
+    fn show(value: Self, mut out: str) {
+        out.push(state_type_string(value))
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CampaignType {
+    CampaignPreElection
+    CampaignElection
+    CampaignTransfer
+}
+
+pub fn campaign_type_string(campaign: CampaignType) -> str {
+    match campaign {
+        .CampaignPreElection => "CampaignPreElection"
+        .CampaignElection => "CampaignElection"
+        .CampaignTransfer => "CampaignTransfer"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReadOnlyOption {
+    ReadOnlySafe
+    ReadOnlyLeaseBased
+    Unknown { value: i32 }
+}
+
+@derive(Eq)
+pub enum RaftError {
+    Message { message: str }
+    ProposalDropped
+}
+
+impl std.Show for RaftError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Message { message } => out.push(message)
+            .ProposalDropped => out.push("raft proposal dropped")
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Config<S: Storage> {
+    pub id: u64 = 0
+    pub election_tick: i64 = 0
+    pub heartbeat_tick: i64 = 0
+    pub storage: Option<S> = .None
+    pub applied: u64 = 0
+    pub async_storage_writes: bool = false
+    pub max_size_per_msg: u64 = 0
+    pub max_committed_size_per_ready: u64 = 0
+    pub max_uncommitted_entries_size: u64 = 0
+    pub max_inflight_msgs: i64 = 0
+    pub max_inflight_bytes: u64 = 0
+    pub check_quorum: bool = false
+    pub pre_vote: bool = false
+    pub read_only_option: ReadOnlyOption = .ReadOnlySafe
+    pub disable_proposal_forwarding: bool = false
+    pub disable_conf_change_validation: bool = false
+    pub step_down_on_removal: bool = false
+    pub random_seed: u64 = 0
+    pub trace_enabled: bool = false
+}
+
+pub fn is_local_msg_target(id: u64) -> bool {
+    id == LOCAL_APPEND_THREAD || id == LOCAL_APPLY_THREAD
+}
+
+pub fn Config.validate<S: Storage>(mut config: Config<S>) -> () fails { RaftError } {
+    if config.id == NONE {
+        fail .Message { message: "cannot use none as id" }
+    }
+    if is_local_msg_target(config.id) {
+        fail .Message { message: "cannot use local target as id" }
+    }
+    if config.heartbeat_tick <= 0 {
+        fail .Message { message: "heartbeat tick must be greater than 0" }
+    }
+    if config.election_tick <= config.heartbeat_tick {
+        fail .Message { message: "election tick must be greater than heartbeat tick" }
+    }
+    if config.storage is .None {
+        fail .Message { message: "storage cannot be nil" }
+    }
+    if config.max_uncommitted_entries_size == 0 {
+        config.max_uncommitted_entries_size = std.u64.MAX
+    }
+    if config.max_committed_size_per_ready == 0 {
+        config.max_committed_size_per_ready = config.max_size_per_msg
+    }
+    if config.max_inflight_msgs <= 0 {
+        fail .Message { message: "max inflight messages must be greater than 0" }
+    }
+    if config.max_inflight_bytes == 0 {
+        config.max_inflight_bytes = std.u64.MAX
+    } else if config.max_inflight_bytes < config.max_size_per_msg {
+        fail .Message { message: "max inflight bytes must be >= max message size" }
+    }
+    if config.read_only_option is .ReadOnlyLeaseBased && !config.check_quorum {
+        fail .Message { message: "CheckQuorum must be enabled when ReadOnlyOption is ReadOnlyLeaseBased" }
+    }
+}
+
+@derive(Copy)
+pub struct SoftState {
+    pub lead: u64 = 0
+    pub raft_state: StateType = .StateFollower
+}
+
+pub struct ReadState {
+    pub index: u64 = 0
+    pub request_ctx: Vec<u8> = []
+}
+
+pub struct ReadIndexRequest {
+    pub request: raft.raftpb.Message = raft.raftpb.Message {}
+    pub index: u64 = 0
+}
+
+pub struct ReadOnly {
+    pub option: ReadOnlyOption = .ReadOnlySafe
+    pub acks: Map<u64, u64> = Map.new()
+    pub unconfirmed_reads: Vec<ReadIndexRequest> = []
+    pub confirmed_reads: u64 = 0
+}
+
+pub fn ReadOnly.new(option: ReadOnlyOption) -> ReadOnly {
+    ReadOnly { option }
+}
+
+pub fn ReadOnly.add_request(mut read_only: ReadOnly, commit_index: u64, move request: raft.raftpb.Message) {
+    read_only.unconfirmed_reads.push(ReadIndexRequest { request, index: commit_index })
+}
+
+pub fn ReadOnly.recv_ack(mut read_only: ReadOnly, from: u64, context: Vec<u8>) -> () fails { RaftError } {
+    if context.is_empty() {
+        return
+    }
+    if context.len() < 8 {
+        fail .Message { message: "invalid read index context length" }
+    }
+    let acknowledged: u64 = 0
+    for i in 0..8 {
+        acknowledged |= context[i].to_u64() << (i * 8)
+    }
+    let previous = read_only.acks.lookup(from) ?? 0
+    read_only.acks.insert(from, std.num.max(previous, acknowledged))
+}
+
+impl raft.quorum.AckedIndexer for ReadOnly {
+    fn acked_index(read_only: ReadOnly, voter_id: u64) -> Option<u64> {
+        read_only.acks.lookup(voter_id)
+    }
+}
+
+pub fn ReadOnly.maybe_advance(mut read_only: ReadOnly, config: raft.quorum.JointConfig) -> Vec<ReadIndexRequest> fails { RaftError } {
+    let new_confirmed = config.committed_index(read_only)
+    if new_confirmed <= read_only.confirmed_reads {
+        return []
+    }
+    let count = new_confirmed - read_only.confirmed_reads
+    if count > read_only.unconfirmed_reads.len() {
+        fail .Message { message: "confirmed read index exceeds pending reads" }
+    }
+    let ready = read_only.unconfirmed_reads.slice(0, count)
+    read_only.unconfirmed_reads = read_only.unconfirmed_reads.slice(count, read_only.unconfirmed_reads.len())
+    read_only.confirmed_reads = new_confirmed
+    ready
+}
+
+pub fn ReadOnly.heartbeat_ctx(read_only: ReadOnly) -> Option<Vec<u8>> {
+    if read_only.unconfirmed_reads.is_empty() {
+        return .None
+    }
+    let position = read_only.confirmed_reads + read_only.unconfirmed_reads.len()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(position)
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+pub struct BasicStatus {
+    pub id: u64 = 0
+    pub hard_state: raft.raftpb.HardState = raft.raftpb.HardState {}
+    pub soft_state: SoftState = SoftState {}
+    pub applied: u64 = 0
+    pub lead_transferee: u64 = 0
+}
+
+pub struct Status {
+    pub basic: BasicStatus = BasicStatus {}
+    pub config: raft.tracker.Config = raft.tracker.Config {}
+    pub progress: Map<u64, raft.tracker.Progress> = Map.new()
+}
+
+pub struct StepOutcome {
+    pub messages: Vec<raft.raftpb.Message> = []
+    pub messages_after_append: Vec<raft.raftpb.Message> = []
+}
+
+pub struct Raft<S: Storage> {
+    pub id: u64 = 0
+    pub term: u64 = 0
+    pub vote: u64 = 0
+    pub read_states: Vec<ReadState> = []
+    pub raft_log: RaftLog<S>
+    pub max_msg_size: u64 = 0
+    pub max_uncommitted_size: u64 = 0
+    pub trk: raft.tracker.ProgressTracker = raft.tracker.make_progress_tracker(0, 0)
+    pub state: StateType = .StateFollower
+    pub is_learner: bool = false
+    pub msgs: Vec<raft.raftpb.Message> = []
+    pub msgs_after_append: Vec<raft.raftpb.Message> = []
+    pub lead: u64 = 0
+    pub lead_transferee: u64 = 0
+    pub pending_conf_index: u64 = 0
+    pub disable_conf_change_validation: bool = false
+    pub uncommitted_size: u64 = 0
+    pub read_only: ReadOnly = ReadOnly {}
+    pub pending_read_index_messages: Vec<raft.raftpb.Message> = []
+    pub election_elapsed: u64 = 0
+    pub heartbeat_elapsed: u64 = 0
+    pub check_quorum: bool = false
+    pub pre_vote: bool = false
+    pub heartbeat_timeout: u64 = 0
+    pub election_timeout: u64 = 0
+    pub randomized_election_timeout: u64 = 0
+    pub disable_proposal_forwarding: bool = false
+    pub step_down_on_removal: bool = false
+    pub random_state: u64 = 0
+    pub random_buffer: u64 = 0
+    pub random_bytes_left: u64 = 0
+    priv trace_enabled: bool = false
+    priv trace_events: Vec<TracingEvent> = []
+}
+
+priv fn random_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(11400714819323198485)
+    let z = state
+    let z = (z ^ (z >> 30)).wrapping_mul(13787848793156543127)
+    let z = (z ^ (z >> 27)).wrapping_mul(10949769294214867729)
+    z ^ (z >> 31)
+}
+
+priv fn random_byte<S: Storage>(mut node: Raft<S>) -> u8 {
+    if node.random_bytes_left == 0 {
+        node.random_buffer = random_next(mut node.random_state)
+        node.random_bytes_left = 8
+    }
+    let shift = (node.random_bytes_left - 1) * 8
+    let byte = (node.random_buffer >> shift) & 255
+    node.random_bytes_left -= 1
+    byte.to_u8()
+}
+
+priv fn random_intn<S: Storage>(mut node: Raft<S>, maximum: u64) -> u64 {
+    if maximum <= 1 {
+        return 0
+    }
+    let value = maximum - 1
+    let bit_len: u64 = 0
+    let remaining = value
+    while remaining > 0 {
+        bit_len += 1
+        remaining >>= 1
+    }
+    let byte_count = (bit_len + 7) / 8
+    let significant_bits = if bit_len % 8 == 0 { 8 } else { bit_len % 8 }
+    let mask = (1u64 << significant_bits) - 1
+    loop {
+        let bytes: Vec<u8> = []
+        for _ in 0..byte_count {
+            bytes.push(random_byte(mut node))
+        }
+        bytes[0] = bytes[0] & mask.to_u8()
+        let candidate: u64 = 0
+        for byte in bytes {
+            candidate = (candidate << 8) | byte.to_u64()
+        }
+        if candidate < maximum {
+            return candidate
+        }
+    }
+}
+
+pub fn Raft.reset_randomized_election_timeout<S: Storage>(mut node: Raft<S>) {
+    node.randomized_election_timeout = node.election_timeout + random_intn(mut node, node.election_timeout)
+}
+
+pub fn Raft.past_election_timeout<S: Storage>(node: Raft<S>) -> bool {
+    node.election_elapsed >= node.randomized_election_timeout
+}
+
+priv fn progress_ids<S: Storage>(node: Raft<S>) -> Vec<u64> {
+    let ids = node.trk.progress.keys()
+    ids.sort()
+    ids
+}
+
+pub fn Raft.reset<S: Storage>(mut node: Raft<S>, term: u64) -> () fails { LogError } {
+    if node.term != term {
+        node.term = term
+        node.vote = NONE
+    }
+    node.lead = NONE
+    node.election_elapsed = 0
+    node.heartbeat_elapsed = 0
+    node.reset_randomized_election_timeout()
+    node.lead_transferee = NONE
+    node.trk.reset_votes()
+    let last_index = node.raft_log.last_index()?
+    for id in progress_ids(node) {
+        if node.trk.progress.get_view(id) is .Some(previous) {
+            let is_learner = previous.is_learner
+            let progress = raft.tracker.Progress.new(
+                0,
+                last_index.wrapping_add(1),
+                move raft.tracker.Inflights.new(node.trk.max_inflight, node.trk.max_inflight_bytes),
+            )
+            progress.is_learner = is_learner
+            if id == node.id {
+                progress.r#match = last_index
+            }
+            node.trk.progress.insert(id, progress)
+        }
+    }
+    node.pending_conf_index = 0
+    node.uncommitted_size = 0
+    node.read_only = ReadOnly.new(node.read_only.option)
+}
+
+pub fn Raft.become_follower<S: Storage>(mut node: Raft<S>, term: u64, lead: u64) -> () fails { LogError } {
+    node.reset(term)?
+    node.lead = lead
+    node.state = .StateFollower
+    trace_node_event(mut node, .BecomeFollower)?
+}
+
+pub fn Raft.become_candidate<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError } {
+    if node.state is .StateLeader {
+        fail .Message { message: "invalid transition [leader -> candidate]" }
+    }
+    let term = node.term.wrapping_add(1)
+    node.reset(term)?
+    node.vote = node.id
+    node.state = .StateCandidate
+    trace_node_event(mut node, .BecomeCandidate)?
+}
+
+pub fn Raft.become_pre_candidate<S: Storage>(mut node: Raft<S>) -> () fails { RaftError } {
+    if node.state is .StateLeader {
+        fail .Message { message: "invalid transition [leader -> pre-candidate]" }
+    }
+    node.trk.reset_votes()
+    node.lead = NONE
+    node.state = .StatePreCandidate
+}
+
+priv fn payload_size(entry: raft.raftpb.Entry) -> u64 {
+    if entry.data is .Some(data) {
+        data.len()
+    } else {
+        0
+    }
+}
+
+priv fn payloads_size(entries: Vec<raft.raftpb.Entry>) -> u64 {
+    let size: u64 = 0
+    for entry in entries {
+        size = size.wrapping_add(payload_size(entry))
+    }
+    size
+}
+
+priv fn increase_uncommitted_size<S: Storage>(mut node: Raft<S>, entries: Vec<raft.raftpb.Entry>) -> bool {
+    let size = payloads_size(entries)
+    if node.uncommitted_size > 0 && size > 0 && node.uncommitted_size.wrapping_add(size) > node.max_uncommitted_size {
+        return false
+    }
+    node.uncommitted_size = node.uncommitted_size.wrapping_add(size)
+    true
+}
+
+pub fn Raft.send<S: Storage>(mut node: Raft<S>, move message: raft.raftpb.Message) -> () fails { LogError, RaftError } {
+    if (message.from_id ?? NONE) == NONE {
+        message.from_id = .Some(node.id)
+    }
+    let message_type = message.message_type ?? .MsgHup
+    if message_type is .MsgVote || message_type is .MsgVoteResp || message_type is .MsgPreVote || message_type is .MsgPreVoteResp {
+        if (message.term ?? 0) == 0 {
+            let name = raft.raftpb.message_type_string(message_type)
+            fail .Message { message: "term should be set when sending $name" }
+        }
+    } else {
+        if (message.term ?? 0) != 0 {
+            let name = raft.raftpb.message_type_string(message_type)
+            let term = message.term ?? 0
+            fail .Message { message: "term should not be set when sending $name (was $term)" }
+        }
+        if message_type != .MsgProp && message_type != .MsgReadIndex {
+            message.term = .Some(node.term)
+        }
+    }
+    trace_send_message(mut node, message)?
+    if message_type is .MsgAppResp || message_type is .MsgVoteResp || message_type is .MsgPreVoteResp {
+        node.msgs_after_append.push(message)
+    } else {
+        if (message.to_id ?? NONE) == node.id {
+            let name = raft.raftpb.message_type_string(message_type)
+            fail .Message { message: "message should not be self-addressed when sending $name" }
+        }
+        node.msgs.push(message)
+    }
+}
+
+priv fn append_entry<S: Storage>(mut node: Raft<S>, entries: Vec<raft.raftpb.Entry>) -> bool fails { LogError, RaftError } {
+    let last_index = node.raft_log.last_index()?
+    let cloned: Vec<raft.raftpb.Entry> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        entry.term = .Some(node.term)
+        entry.index = .Some(last_index.wrapping_add(i).wrapping_add(1))
+        cloned.push(entry)
+    }
+    if !increase_uncommitted_size(mut node, cloned) {
+        return false
+    }
+    for entry in cloned {
+        if (entry.entry_type ?? .EntryNormal) is .EntryNormal {
+            trace_node_event(mut node, .Replicate)?
+        }
+    }
+    let appended = node.raft_log.append(cloned)?
+    node.send(move raft.raftpb.Message {
+        to_id: .Some(node.id),
+        message_type: .Some(.MsgAppResp),
+        index: .Some(appended),
+    })?
+    true
+}
+
+pub fn Raft.become_leader<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError } {
+    if node.state is .StateFollower {
+        fail .Message { message: "invalid transition [follower -> leader]" }
+    }
+    let term = node.term
+    node.reset(term)?
+    node.lead = node.id
+    node.state = .StateLeader
+    if node.trk.progress.get_cloned(node.id) is .Some(progress) {
+        progress.become_replicate()
+        progress.recent_active = true
+        node.trk.progress.insert(node.id, progress)
+    }
+    node.pending_conf_index = node.raft_log.last_index()?
+    trace_node_event(mut node, .BecomeLeader)?
+    let accepted = append_entry(mut node, [raft.raftpb.Entry {}])?
+    if !accepted {
+        fail .Message { message: "empty entry was dropped" }
+    }
+}
+
+pub fn Raft.hard_state<S: Storage>(node: Raft<S>) -> raft.raftpb.HardState {
+    raft.raftpb.HardState {
+        term: .Some(node.term),
+        vote: .Some(node.vote),
+        commit: .Some(node.raft_log.committed),
+    }
+}
+
+pub fn Raft.soft_state<S: Storage>(node: Raft<S>) -> SoftState {
+    SoftState { lead: node.lead, raft_state: node.state }
+}
+
+pub fn Raft.status<S: Storage>(node: Raft<S>) -> Status {
+    let progress: Map<u64, raft.tracker.Progress> = Map.new()
+    if node.state is .StateLeader {
+        for id in progress_ids(node) {
+            if node.trk.progress.get_cloned(id) is .Some(value) {
+                progress.insert(id, value)
+            }
+        }
+    }
+    Status {
+        basic: BasicStatus {
+            id: node.id,
+            hard_state: node.hard_state(),
+            soft_state: node.soft_state(),
+            applied: node.raft_log.applied,
+            lead_transferee: node.lead_transferee,
+        },
+        config: node.trk.config.clone_config(),
+        progress,
+    }
+}
+
+pub fn Raft.load_state<S: Storage>(mut node: Raft<S>, state: raft.raftpb.HardState) -> () fails { LogError, RaftError } {
+    let commit = state.commit ?? 0
+    if commit < node.raft_log.committed || commit > node.raft_log.last_index()? {
+        let committed = node.raft_log.committed
+        let last = node.raft_log.last_index()?
+        let id = node.id
+        fail .Message { message: "$id state.commit $commit is out of range [$committed, $last]" }
+    }
+    node.raft_log.committed = commit
+    node.term = state.term ?? 0
+    node.vote = state.vote ?? 0
+}
+
+pub fn Raft.maybe_commit<S: Storage>(mut node: Raft<S>) -> bool fails { LogError } {
+    let committed = node.trk.committed()
+    let updated = node.raft_log.maybe_commit(EntryId { term: node.term, index: committed })?
+    trace_node_event(mut node, .Commit)?
+    updated
+}
+
+pub fn Raft.switch_to_config<S: Storage>(mut node: Raft<S>, config: raft.tracker.Config, progress: Map<u64, raft.tracker.Progress>) -> raft.raftpb.ConfState fails { LogError, RaftError, raft.tracker.TrackerError } {
+    trace_apply_conf(mut node, config)?
+    node.trk.config = config.clone()
+    node.trk.progress = progress.clone()
+    let state = node.trk.conf_state()
+    let own = node.trk.progress.get_view(node.id)
+    node.is_learner = if own is .Some(value) { value.is_learner } else { false }
+    if (own is .None || node.is_learner) && node.state is .StateLeader {
+        if node.step_down_on_removal {
+            node.become_follower(node.term, NONE)?
+        }
+        return state
+    }
+    if node.state != .StateLeader || state.voters.len() == 0 {
+        return state
+    }
+    if node.maybe_commit()? {
+        node.bcast_append()?
+    } else {
+        for id in progress_ids(node) {
+            if id != node.id {
+                let _ = node.maybe_send_append(id, false)?
+            }
+        }
+    }
+    if node.lead_transferee != NONE && !node.trk.config.voters.ids().contains(node.lead_transferee) {
+        node.lead_transferee = NONE
+    }
+    state
+}
+
+pub fn Raft.new<S: Storage>(move config: Config<S>) -> Raft<S> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    config.validate()?
+    let applied = config.applied
+    let storage = config.storage ?? fail RaftError.Message { message: "storage cannot be nil" }
+    let raft_log = RaftLog.new_with_size(move storage, config.max_committed_size_per_ready)?
+    let (hard_state, conf_state) = Storage.initial_state(mut raft_log.storage)?
+    let node = Raft {
+        id: config.id,
+        raft_log,
+        max_msg_size: config.max_size_per_msg,
+        max_uncommitted_size: config.max_uncommitted_entries_size,
+        trk: raft.tracker.make_progress_tracker(config.max_inflight_msgs.to_u64(), config.max_inflight_bytes),
+        read_only: ReadOnly.new(config.read_only_option),
+        check_quorum: config.check_quorum,
+        pre_vote: config.pre_vote,
+        heartbeat_timeout: config.heartbeat_tick.to_u64(),
+        election_timeout: config.election_tick.to_u64(),
+        disable_proposal_forwarding: config.disable_proposal_forwarding,
+        disable_conf_change_validation: config.disable_conf_change_validation,
+        step_down_on_removal: config.step_down_on_removal,
+        random_state: config.random_seed,
+        trace_enabled: config.trace_enabled,
+    }
+    trace_node_event(mut node, .InitState)?
+    let last_id = node.raft_log.last_entry_id()?
+    let changer = raft.confchange.Changer { tracker: node.trk.clone(), last_index: last_id.index }
+    let (restored_config, restored_progress) = raft.confchange.restore(changer, conf_state)?
+    let actual = node.switch_to_config(restored_config, restored_progress)?
+    raft.raftpb.conf_state_equivalent(.Some(conf_state), .Some(actual))?
+    if !is_empty_hard_state(hard_state) {
+        if hard_state is .Some(state) {
+            node.load_state(state)?
+        }
+    }
+    if applied > 0 {
+        node.raft_log.applied_to(applied, 0)?
+    }
+    let term = node.term
+    node.become_follower(term, NONE)?
+    node
+}
+
+pub fn Raft.maybe_send_snapshot<S: Storage>(mut node: Raft<S>, to: u64) -> bool fails { LogError, RaftError } {
+    if node.trk.progress.get_view(to) is .Some(progress) {
+        if !progress.recent_active {
+            return false
+        }
+    } else {
+        return false
+    }
+    let snapshot_result = try node.raft_log.snapshot()
+    let snapshot = match snapshot_result {
+        .Ok(value) => value.clone()
+        .Err(.SnapshotTemporarilyUnavailable) => return false
+        .Err(error) => fail error
+    }
+    if is_empty_snap(.Some(snapshot.clone())) {
+        fail .Message { message: "need non-empty snapshot" }
+    }
+    let index = if snapshot.metadata is .Some(metadata) { metadata.index ?? 0 } else { 0 }
+    if node.trk.progress.get_cloned(to) is .Some(progress) {
+        progress.become_snapshot(index)
+        node.trk.progress.insert(to, progress)
+    }
+    node.send(move raft.raftpb.Message {
+        to_id: .Some(to),
+        message_type: .Some(.MsgSnap),
+        snapshot: .Some(snapshot),
+    })?
+    true
+}
+
+pub fn Raft.maybe_send_append<S: Storage>(mut node: Raft<S>, to: u64, send_if_empty: bool) -> bool fails { LogError, RaftError, raft.tracker.TrackerError } {
+    if node.trk.progress.get_view(to) is .Some(progress) {
+        if progress.is_paused()? {
+            return false
+        }
+    } else {
+        return false
+    }
+    let next = (node.trk.progress.get_view(to) ?? fail RaftError.Message { message: "missing progress" }).next
+    let previous_index = next.wrapping_sub(1)
+    let previous_term_result = try node.raft_log.term(previous_index)
+    let previous_term = match previous_term_result {
+        .Ok(value) => value
+        .Err(_) => return node.maybe_send_snapshot(to)?
+    }
+    let entries: Vec<raft.raftpb.Entry> = []
+    let entries_failed: bool = false
+    let progress = node.trk.progress.get_view(to) ?? fail RaftError.Message { message: "missing progress" }
+    if progress.state != .StateReplicate || !progress.inflights.full() {
+        let entries_result = try node.raft_log.entries(next, node.max_msg_size)
+        match entries_result {
+            .Ok(value) => entries = value
+            .Err(_) => entries_failed = true
+        }
+    }
+    if entries.len() == 0 && !send_if_empty {
+        return false
+    }
+    if entries_failed {
+        return node.maybe_send_snapshot(to)?
+    }
+    let committed = node.raft_log.committed
+    node.send(move raft.raftpb.Message {
+        to_id: .Some(to),
+        message_type: .Some(.MsgApp),
+        index: .Some(previous_index),
+        log_term: .Some(previous_term),
+        entries: entries.clone(),
+        commit: .Some(committed),
+    })?
+    if node.trk.progress.get_cloned(to) is .Some(updated) {
+        updated.sent_entries(entries.len(), payloads_size(entries))?
+        updated.sent_commit(committed)
+        node.trk.progress.insert(to, updated)
+    }
+    true
+}
+
+pub fn Raft.send_append<S: Storage>(mut node: Raft<S>, to: u64) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let _ = node.maybe_send_append(to, true)?
+}
+
+pub fn Raft.send_timeout_now<S: Storage>(mut node: Raft<S>, to: u64) -> () fails { LogError, RaftError } {
+    node.send(raft.raftpb.Message {
+        to_id: .Some(to),
+        message_type: .Some(.MsgTimeoutNow),
+    })?
+}
+
+pub fn Raft.bcast_append<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    for id in progress_ids(node) {
+        if id != node.id {
+            node.send_append(id)?
+        }
+    }
+}
+
+pub fn Raft.send_heartbeat<S: Storage>(mut node: Raft<S>, to: u64, move context: Option<Vec<u8>>) -> () fails { LogError, RaftError } {
+    if node.trk.progress.get_cloned(to) is .Some(progress) {
+        let commit = std.num.min(progress.r#match, node.raft_log.committed)
+        node.send(move raft.raftpb.Message {
+            to_id: .Some(to),
+            message_type: .Some(.MsgHeartbeat),
+            commit: .Some(commit),
+            context: move context,
+        })?
+        progress.sent_commit(commit)
+        node.trk.progress.insert(to, progress)
+    }
+}
+
+pub fn Raft.bcast_heartbeat<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError } {
+    let context = node.read_only.heartbeat_ctx()
+    for id in progress_ids(node) {
+        if id != node.id {
+            node.send_heartbeat(id, context.clone())?
+        }
+    }
+}
+
+pub fn Raft.handle_append_entries<S: Storage>(mut node: Raft<S>, message: raft.raftpb.Message) -> () fails { LogError, RaftError } {
+    let previous = EntryId { term: message.log_term ?? 0, index: message.index ?? 0 }
+    if previous.index < node.raft_log.committed {
+        let committed = node.raft_log.committed
+        node.send(move raft.raftpb.Message {
+            to_id: message.from_id,
+            message_type: .Some(.MsgAppResp),
+            index: .Some(committed),
+        })?
+        return
+    }
+    let slice = LogSlice {
+        term: message.term ?? 0,
+        prev: previous,
+        entries: message.entries.clone(),
+    }
+    let (last_index, accepted) = node.raft_log.maybe_append(slice, message.commit ?? 0)?
+    if accepted {
+        node.send(move raft.raftpb.Message {
+            to_id: message.from_id,
+            message_type: .Some(.MsgAppResp),
+            index: .Some(last_index),
+        })?
+        return
+    }
+    let hint_index = std.num.min(message.index ?? 0, node.raft_log.last_index()?)
+    let (hint_index, hint_term) = node.raft_log.find_conflict_by_term(hint_index, message.log_term ?? 0)?
+    node.send(move raft.raftpb.Message {
+        to_id: message.from_id,
+        message_type: .Some(.MsgAppResp),
+        index: message.index,
+        reject: .Some(true),
+        reject_hint: .Some(hint_index),
+        log_term: .Some(hint_term),
+    })?
+}
+
+pub fn Raft.handle_heartbeat<S: Storage>(mut node: Raft<S>, message: raft.raftpb.Message) -> () fails { LogError, RaftError } {
+    node.raft_log.commit_to(message.commit ?? 0)?
+    node.send(move raft.raftpb.Message {
+        to_id: message.from_id,
+        message_type: .Some(.MsgHeartbeatResp),
+        context: message.context.clone(),
+    })?
+}
+
+pub fn Raft.has_unapplied_conf_changes<S: Storage>(node: Raft<S>) -> bool fails { LogError } {
+    if node.raft_log.applied >= node.raft_log.committed {
+        return false
+    }
+    let current = node.raft_log.applied + 1
+    let hi = node.raft_log.committed + 1
+    while current < hi {
+        let entries = node.raft_log.slice(current, hi, node.raft_log.max_applying_ents_size)?
+        if entries.is_empty() {
+            fail LogError.EmptyScan { lo: current, hi }
+        }
+        for entry in entries {
+            let entry_type = entry.entry_type ?? .EntryNormal
+            if entry_type is .EntryConfChange || entry_type is .EntryConfChangeV2 {
+                return true
+            }
+        }
+        current += entries.len()
+    }
+    false
+}
+
+pub fn Raft.promotable<S: Storage>(node: Raft<S>) -> bool {
+    if node.trk.progress.get_view(node.id) is .Some(progress) {
+        !progress.is_learner && !node.raft_log.has_next_or_in_progress_snapshot()
+    } else {
+        false
+    }
+}
+
+priv fn vote_response_type(message_type: raft.raftpb.MessageType) -> raft.raftpb.MessageType fails { RaftError } {
+    match message_type {
+        .MsgVote => .MsgVoteResp
+        .MsgPreVote => .MsgPreVoteResp
+        _ => {
+            let name = raft.raftpb.message_type_string(message_type)
+            fail .Message { message: "not a vote message: $name" }
+        }
+    }
+}
+
+pub fn Raft.campaign<S: Storage>(mut node: Raft<S>, campaign: CampaignType) -> () fails { LogError, RaftError } {
+    let term: u64 = 0
+    let vote_message: raft.raftpb.MessageType = .MsgVote
+    if campaign is .CampaignPreElection {
+        node.become_pre_candidate()?
+        vote_message = .MsgPreVote
+        term = node.term.wrapping_add(1)
+    } else {
+        node.become_candidate()?
+        vote_message = .MsgVote
+        term = node.term
+    }
+    let ids = node.trk.voter_nodes()
+    for id in ids {
+        if id == node.id {
+            let response_type = vote_response_type(vote_message)?
+            node.send(move raft.raftpb.Message {
+                to_id: .Some(id),
+                term: .Some(term),
+                message_type: .Some(response_type),
+            })?
+            continue
+        }
+        let last = node.raft_log.last_entry_id()?
+        let context: Option<Vec<u8>> = if campaign is .CampaignTransfer {
+            .Some(std.bytes.of_str(campaign_type_string(campaign)))
+        } else {
+            .None
+        }
+        node.send(move raft.raftpb.Message {
+            to_id: .Some(id),
+            term: .Some(term),
+            message_type: .Some(vote_message),
+            index: .Some(last.index),
+            log_term: .Some(last.term),
+            context: move context,
+        })?
+    }
+}
+
+pub fn Raft.hup<S: Storage>(mut node: Raft<S>, campaign: CampaignType) -> () fails { LogError, RaftError } {
+    if node.state is .StateLeader || !node.promotable() || node.has_unapplied_conf_changes()? {
+        return
+    }
+    node.campaign(campaign)?
+}
+
+pub fn Raft.poll<S: Storage>(mut node: Raft<S>, id: u64, vote: bool) -> raft.tracker.VoteTally {
+    node.trk.record_vote(id, vote)
+    node.trk.tally_votes()
+}
+
+pub fn Raft.committed_entry_in_current_term<S: Storage>(node: Raft<S>) -> bool fails { LogError } {
+    let result = try node.raft_log.term(node.raft_log.committed)
+    zero_term_on_out_of_bounds(result)? == node.term
+}
+
+pub fn Raft.response_to_read_index_req<S: Storage>(mut node: Raft<S>, request: ReadIndexRequest, read_index: u64) -> raft.raftpb.Message fails { RaftError } {
+    let from = request.request.from_id ?? NONE
+    if from == NONE || from == node.id {
+        if request.request.entries.is_empty() {
+            fail .Message { message: "read index request has no context entry" }
+        }
+        node.read_states.push(ReadState {
+            index: read_index,
+            request_ctx: (request.request.entries[0].data ?? []).clone(),
+        })
+        return raft.raftpb.Message {}
+    }
+    raft.raftpb.Message {
+        message_type: .Some(.MsgReadIndexResp),
+        to_id: request.request.from_id,
+        index: .Some(read_index),
+        entries: request.request.entries.clone(),
+    }
+}
+
+pub fn Raft.send_msg_read_index_response<S: Storage>(mut node: Raft<S>, move message: raft.raftpb.Message) -> () fails { LogError, RaftError } {
+    if node.read_only.option is .ReadOnlySafe {
+        let committed = node.raft_log.committed
+        node.read_only.add_request(committed, move message)
+        if node.read_only.heartbeat_ctx() is .Some(context) {
+            node.read_only.recv_ack(node.id, context)?
+        }
+        node.bcast_heartbeat()?
+    } else if node.read_only.option is .ReadOnlyLeaseBased {
+        let request = ReadIndexRequest { request: message, index: node.raft_log.committed }
+        let response = node.response_to_read_index_req(request, node.raft_log.committed)?
+        if (response.to_id ?? NONE) != NONE {
+            node.send(move response)?
+        }
+    }
+}
+
+pub fn Raft.release_pending_read_index_messages<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError } {
+    if node.pending_read_index_messages.is_empty() {
+        return
+    }
+    if !node.committed_entry_in_current_term()? {
+        return
+    }
+    let pending = std.mem.take(mut node.pending_read_index_messages)
+    for message in pending {
+        node.send_msg_read_index_response(message.clone())?
+    }
+}
+
+priv fn decode_conf_change(entry: raft.raftpb.Entry) -> raft.raftpb.ConfChangeI fails { RaftError } {
+    let data = entry.data ?? []
+    let opts = proto.Options.standard()
+    if (entry.entry_type ?? .EntryNormal) is .EntryConfChange {
+        let decoded = try {
+            raft.raftpb.ConfChange.decode(data, opts)?
+        } catch {
+            failure => fail RaftError.Message { message: std.text.show(failure) }
+        }
+        return .V1(decoded)
+    }
+    let decoded = try {
+        raft.raftpb.ConfChangeV2.decode(data, opts)?
+    } catch {
+        failure => fail RaftError.Message { message: std.text.show(failure) }
+    }
+    .V2(decoded)
+}
+
+pub fn conf_change_to_msg(move change: Option<raft.raftpb.ConfChangeI>) -> raft.raftpb.Message {
+    if change is .None {
+        return raft.raftpb.Message {
+            message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry { entry_type: .Some(.EntryConfChangeV2) }],
+        }
+    }
+    if change is .Some(.V1(value)) {
+        return raft.raftpb.Message {
+            message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry {
+                entry_type: .Some(.EntryConfChange),
+                data: .Some(raft.raftpb.ConfChange.encode(value)),
+            }],
+        }
+    }
+    if change is .Some(.V2(value)) {
+        return raft.raftpb.Message {
+            message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry {
+                entry_type: .Some(.EntryConfChangeV2),
+                data: .Some(raft.raftpb.ConfChangeV2.encode(value)),
+            }],
+        }
+    }
+    raft.raftpb.Message {}
+}
+
+pub fn Raft.apply_conf_change<S: Storage>(mut node: Raft<S>, change: raft.raftpb.ConfChangeV2) -> raft.raftpb.ConfState fails { LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError } {
+    let last_index = node.raft_log.last_index()?
+    let changer = raft.confchange.Changer { tracker: node.trk.clone(), last_index }
+    let (config, progress) = if raft.raftpb.conf_change_leave_joint(change) {
+        changer.leave_joint()?
+    } else {
+        let (auto_leave, enter_joint) = raft.raftpb.conf_change_enter_joint(change)?
+        if enter_joint {
+            changer.enter_joint(auto_leave, change.changes)?
+        } else {
+            changer.simple(change.changes)?
+        }
+    }
+    node.switch_to_config(config, progress)?
+}
+
+pub fn Raft.restore<S: Storage>(mut node: Raft<S>, snapshot: raft.raftpb.Snapshot) -> bool fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let normalized = raft.raftpb.ensure_snapshot(.Some(snapshot.clone()))
+    let index = snapshot_index(normalized)
+    if index <= node.raft_log.committed {
+        return false
+    }
+    if node.state != .StateFollower {
+        let term = node.term.wrapping_add(1)
+        node.become_follower(term, NONE)?
+        return false
+    }
+    let conf_state = snapshot_conf_state(normalized)
+    let found: bool = false
+    for id in conf_state.voters {
+        if id == node.id {
+            found = true
+        }
+    }
+    for id in conf_state.learners {
+        if id == node.id {
+            found = true
+        }
+    }
+    for id in conf_state.voters_outgoing {
+        if id == node.id {
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    let id = EntryId { term: snapshot_term(normalized), index }
+    if node.raft_log.match_term(id)? {
+        node.raft_log.commit_to(index)?
+        return false
+    }
+    node.raft_log.restore(normalized)
+    node.trk = raft.tracker.make_progress_tracker(node.trk.max_inflight, node.trk.max_inflight_bytes)
+    let last_index = node.raft_log.last_index()?
+    let changer = raft.confchange.Changer { tracker: node.trk.clone(), last_index }
+    let (config, progress) = try {
+        raft.confchange.restore(changer, conf_state)?
+    } catch {
+        failure => fail RaftError.Message { message: std.text.show(failure) }
+    }
+    let actual = node.switch_to_config(config, progress)?
+    try {
+        raft.raftpb.conf_state_equivalent(.Some(conf_state), .Some(actual))?
+    } catch {
+        failure => fail RaftError.Message { message: std.text.show(failure) }
+    }
+    true
+}
+
+pub fn Raft.handle_snapshot<S: Storage>(mut node: Raft<S>, message: raft.raftpb.Message) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let snapshot = if message.snapshot is .Some(value) { value } else { raft.raftpb.Snapshot {} }
+    if node.restore(snapshot)? {
+        let last_index = node.raft_log.last_index()?
+        node.send(move raft.raftpb.Message {
+            to_id: message.from_id,
+            message_type: .Some(.MsgAppResp),
+            index: .Some(last_index),
+        })?
+    } else {
+        let committed = node.raft_log.committed
+        node.send(move raft.raftpb.Message {
+            to_id: message.from_id,
+            message_type: .Some(.MsgAppResp),
+            index: .Some(committed),
+        })?
+    }
+}
+
+priv fn reduce_uncommitted_size<S: Storage>(mut node: Raft<S>, size: u64) {
+    if size > node.uncommitted_size {
+        node.uncommitted_size = 0
+    } else {
+        node.uncommitted_size -= size
+    }
+}
+
+pub fn Raft.applied_to<S: Storage>(mut node: Raft<S>, index: u64, size: u64) -> () fails { LogError } {
+    let new_applied = std.num.max(index, node.raft_log.applied)
+    node.raft_log.applied_to(new_applied, size)?
+    if node.trk.config.auto_leave && new_applied >= node.pending_conf_index && node.state is .StateLeader {
+        let message = conf_change_to_msg(.None)
+        let _result: Option<()> = try {
+            step_inner(mut node, .Some(message))?
+        }
+    }
+}
+
+pub fn Raft.applied_snap<S: Storage>(mut node: Raft<S>, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+    let index = snapshot_index(snapshot)
+    node.raft_log.stable_snap_to(index)
+    node.applied_to(index, 0)?
+}
+
+priv fn step_leader<S: Storage>(mut node: Raft<S>, move message: raft.raftpb.Message) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    if message_type is .MsgBeat {
+        node.bcast_heartbeat()?
+        return
+    }
+    if message_type is .MsgCheckQuorum {
+        if !node.trk.quorum_active() {
+            let term = node.term
+            node.become_follower(term, NONE)?
+        }
+        for id in progress_ids(node) {
+            if id != node.id {
+                if node.trk.progress.get_cloned(id) is .Some(progress) {
+                    progress.recent_active = false
+                    node.trk.progress.insert(id, progress)
+                }
+            }
+        }
+        return
+    }
+    if message_type is .MsgProp {
+        if message.entries.is_empty() {
+            let id = node.id
+            fail .Message { message: "$id stepped empty MsgProp" }
+        }
+        if !node.trk.progress.contains(node.id) || node.lead_transferee != NONE {
+            fail .ProposalDropped
+        }
+        for i in 0..message.entries.len() {
+            let entry_type = message.entries[i].entry_type ?? .EntryNormal
+            if entry_type is .EntryConfChange || entry_type is .EntryConfChangeV2 {
+                let change = decode_conf_change(message.entries[i].clone())?
+                let change = raft.raftpb.conf_change_as_v2(change)
+                let already_pending = node.pending_conf_index > node.raft_log.applied
+                let already_joint = node.trk.config.voters.second.len() > 0
+                let wants_leave_joint = change.changes.is_empty()
+                let invalid = already_pending || (already_joint && !wants_leave_joint) || (!already_joint && wants_leave_joint)
+                if invalid && !node.disable_conf_change_validation {
+                    message.entries[i] = raft.raftpb.Entry { entry_type: .Some(.EntryNormal) }
+                } else {
+                    node.pending_conf_index = node.raft_log.last_index()?.wrapping_add(i).wrapping_add(1)
+                    trace_change_conf(mut node, change)?
+                }
+            }
+        }
+        if !append_entry(mut node, message.entries)? {
+            fail .ProposalDropped
+        }
+        node.bcast_append()?
+        return
+    }
+    if message_type is .MsgReadIndex {
+        if node.trk.is_singleton() {
+            let request = ReadIndexRequest { request: message, index: node.raft_log.committed }
+            let response = node.response_to_read_index_req(request, node.raft_log.committed)?
+            if (response.to_id ?? NONE) != NONE {
+                node.send(move response)?
+            }
+            return
+        }
+        if !node.committed_entry_in_current_term()? {
+            node.pending_read_index_messages.push(message)
+            return
+        }
+        node.send_msg_read_index_response(message)?
+        return
+    }
+    if message_type is .MsgTransferLeader {
+        let from = message.from_id ?? NONE
+        let progress = if node.trk.progress.get_cloned(from) is .Some(value) { value } else { return }
+        if progress.is_learner {
+            return
+        }
+        if node.lead_transferee != NONE {
+            if node.lead_transferee == from {
+                return
+            }
+            node.lead_transferee = NONE
+        }
+        if from == node.id {
+            return
+        }
+        node.election_elapsed = 0
+        node.lead_transferee = from
+        if progress.r#match == node.raft_log.last_index()? {
+            node.send_timeout_now(from)?
+        } else {
+            node.send_append(from)?
+        }
+        return
+    }
+    if message_type is .MsgForgetLeader {
+        return
+    }
+    if message_type is .MsgAppResp {
+        if node.trk.progress.get_cloned(message.from_id ?? NONE) is .Some(progress) {
+            let from = message.from_id ?? NONE
+            progress.recent_active = true
+            if message.reject ?? false {
+                let next_probe = message.reject_hint ?? 0
+                let next_probe = if (message.log_term ?? 0) > 0 {
+                    let (index, _) = node.raft_log.find_conflict_by_term(next_probe, message.log_term ?? 0)?
+                    index
+                } else {
+                    next_probe
+                }
+                let decreased = progress.maybe_decr_to(message.index ?? 0, next_probe)
+                if decreased && progress.state is .StateReplicate {
+                    progress.become_probe()
+                }
+                node.trk.progress.insert(from, progress)
+                if decreased {
+                    node.send_append(from)?
+                }
+                return
+            }
+            let updated = progress.maybe_update(message.index ?? 0) || (progress.r#match == (message.index ?? 0) && progress.state is .StateProbe)
+            let can_bump: bool = false
+            if updated {
+                if progress.state is .StateProbe {
+                    progress.become_replicate()
+                } else if progress.state is .StateSnapshot && progress.r#match + 1 >= node.raft_log.first_index()? {
+                    progress.become_probe()
+                    progress.become_replicate()
+                } else if progress.state is .StateReplicate {
+                    progress.inflights.free_le(message.index ?? 0)
+                }
+                can_bump = from != node.id && progress.can_bump_commit(node.raft_log.committed)
+            }
+            node.trk.progress.insert(from, progress.clone())
+            if updated {
+                if node.maybe_commit()? {
+                    node.release_pending_read_index_messages()?
+                    node.bcast_append()?
+                } else if can_bump {
+                    node.send_append(from)?
+                }
+                if from != node.id {
+                    while node.maybe_send_append(from, false)? {}
+                }
+                if from == node.lead_transferee && progress.r#match == node.raft_log.last_index()? {
+                    node.send_timeout_now(from)?
+                }
+            }
+        }
+        return
+    }
+    if message_type is .MsgHeartbeatResp {
+        if node.trk.progress.get_cloned(message.from_id ?? NONE) is .Some(progress) {
+            let from = message.from_id ?? NONE
+            progress.recent_active = true
+            progress.msg_app_flow_paused = false
+            let should_send = progress.r#match < node.raft_log.last_index()? || progress.state is .StateProbe
+            node.trk.progress.insert(from, progress)
+            if should_send {
+                node.send_append(from)?
+            }
+            if node.read_only.option is .ReadOnlySafe && message.context is .Some(context) && context.len() > 0 {
+                node.read_only.recv_ack(from, context)?
+                let voters = node.trk.config.voters.clone()
+                let ready = node.read_only.maybe_advance(voters)?
+                for request in ready {
+                    let index = request.index
+                    let response = node.response_to_read_index_req(request, index)?
+                    if (response.to_id ?? NONE) != NONE {
+                        node.send(move response)?
+                    }
+                }
+            }
+        }
+        return
+    }
+    if message_type is .MsgSnapStatus {
+        if node.trk.progress.get_cloned(message.from_id ?? NONE) is .Some(progress) {
+            if progress.state != .StateSnapshot {
+                return
+            }
+            if !(message.reject ?? false) {
+                progress.become_probe()
+            } else {
+                progress.pending_snapshot = 0
+                progress.become_probe()
+            }
+            progress.msg_app_flow_paused = true
+            node.trk.progress.insert(message.from_id ?? NONE, progress)
+        }
+        return
+    }
+    if message_type is .MsgUnreachable {
+        if node.trk.progress.get_cloned(message.from_id ?? NONE) is .Some(progress) {
+            if progress.state is .StateReplicate {
+                progress.become_probe()
+                node.trk.progress.insert(message.from_id ?? NONE, progress)
+            }
+        }
+    }
+}
+
+priv fn step_candidate<S: Storage>(mut node: Raft<S>, move message: raft.raftpb.Message) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    if message_type is .MsgProp {
+        fail .ProposalDropped
+    }
+    if message_type is .MsgApp {
+        let term = message.term ?? 0
+        let from = message.from_id ?? NONE
+        node.become_follower(term, from)?
+        node.handle_append_entries(message)?
+        return
+    }
+    if message_type is .MsgHeartbeat {
+        let term = message.term ?? 0
+        let from = message.from_id ?? NONE
+        node.become_follower(term, from)?
+        node.handle_heartbeat(message)?
+        return
+    }
+    if message_type is .MsgSnap {
+        let term = message.term ?? 0
+        let from = message.from_id ?? NONE
+        node.become_follower(term, from)?
+        node.handle_snapshot(message)?
+        return
+    }
+    let response_type = if node.state is .StatePreCandidate { raft.raftpb.MessageType.MsgPreVoteResp } else { raft.raftpb.MessageType.MsgVoteResp }
+    if message_type == response_type {
+        let tally = node.poll(message.from_id ?? NONE, !(message.reject ?? false))
+        if tally.result is .VoteWon {
+            if node.state is .StatePreCandidate {
+                node.campaign(.CampaignElection)?
+            } else {
+                node.become_leader()?
+                node.bcast_append()?
+            }
+        } else if tally.result is .VoteLost {
+            let term = node.term
+            node.become_follower(term, NONE)?
+        }
+    }
+}
+
+priv fn step_follower<S: Storage>(mut node: Raft<S>, move message: raft.raftpb.Message) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    if message_type is .MsgProp {
+        if node.lead == NONE || node.disable_proposal_forwarding {
+            fail .ProposalDropped
+        }
+        message.to_id = .Some(node.lead)
+        node.send(move message)?
+        return
+    }
+    if message_type is .MsgApp {
+        node.election_elapsed = 0
+        node.lead = message.from_id ?? NONE
+        node.handle_append_entries(message)?
+        return
+    }
+    if message_type is .MsgHeartbeat {
+        node.election_elapsed = 0
+        node.lead = message.from_id ?? NONE
+        node.handle_heartbeat(message)?
+        return
+    }
+    if message_type is .MsgSnap {
+        node.election_elapsed = 0
+        node.lead = message.from_id ?? NONE
+        node.handle_snapshot(message)?
+        return
+    }
+    if message_type is .MsgTransferLeader {
+        if node.lead != NONE {
+            message.to_id = .Some(node.lead)
+            node.send(move message)?
+        }
+        return
+    }
+    if message_type is .MsgForgetLeader {
+        if node.read_only.option != .ReadOnlyLeaseBased {
+            node.lead = NONE
+        }
+        return
+    }
+    if message_type is .MsgTimeoutNow {
+        node.hup(.CampaignTransfer)?
+        return
+    }
+    if message_type is .MsgReadIndex {
+        if node.lead != NONE {
+            message.to_id = .Some(node.lead)
+            node.send(move message)?
+        }
+        return
+    }
+    if message_type is .MsgReadIndexResp {
+        if message.entries.len() == 1 {
+            node.read_states.push(ReadState {
+                index: message.index ?? 0,
+                request_ctx: (message.entries[0].data ?? []).clone(),
+            })
+        }
+    }
+}
+
+priv fn step_inner<S: Storage>(mut node: Raft<S>, move input: Option<raft.raftpb.Message>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let message = input ?? fail RaftError.Message { message: "nil message" }
+    let message_type = message.message_type ?? .MsgHup
+    trace_receive_message(mut node, message)?
+    let message_term = message.term ?? 0
+    if message_term > node.term {
+        if message_type is .MsgVote || message_type is .MsgPreVote {
+            let force = if message.context is .Some(context) { context == std.bytes.of_str(campaign_type_string(.CampaignTransfer)) } else { false }
+            let in_lease = node.check_quorum && node.lead != NONE && node.election_elapsed < node.election_timeout
+            if !force && in_lease {
+                return
+            }
+        }
+        if message_type is .MsgPreVote {
+        } else if message_type is .MsgPreVoteResp && !(message.reject ?? false) {
+        } else {
+            let lead = if message_type is .MsgApp || message_type is .MsgHeartbeat || message_type is .MsgSnap { message.from_id ?? NONE } else { NONE }
+            node.become_follower(message_term, lead)?
+        }
+    } else if message_term < node.term && message_term != 0 {
+        if (node.check_quorum || node.pre_vote) && (message_type is .MsgHeartbeat || message_type is .MsgApp) {
+            node.send(move raft.raftpb.Message {
+                to_id: message.from_id,
+                message_type: .Some(.MsgAppResp),
+            })?
+        } else if message_type is .MsgPreVote {
+            node.send(move raft.raftpb.Message {
+                to_id: message.from_id,
+                term: .Some(node.term),
+                message_type: .Some(.MsgPreVoteResp),
+                reject: .Some(true),
+            })?
+        } else if message_type is .MsgStorageAppendResp {
+            if message.snapshot is .Some(snapshot) {
+                node.applied_snap(snapshot)?
+            }
+        }
+        return
+    }
+    if message_type is .MsgHup {
+        if node.pre_vote {
+            node.hup(.CampaignPreElection)?
+        } else {
+            node.hup(.CampaignElection)?
+        }
+        return
+    }
+    if message_type is .MsgStorageAppendResp {
+        let index = message.index ?? 0
+        if index != 0 {
+            node.raft_log.stable_to(EntryId { term: message.log_term ?? 0, index })
+        }
+        if message.snapshot is .Some(snapshot) {
+            node.applied_snap(snapshot)?
+        }
+        return
+    }
+    if message_type is .MsgStorageApplyResp {
+        if !message.entries.is_empty() {
+            let index = message.entries[message.entries.len() - 1].index ?? 0
+            node.applied_to(index, ents_size(message.entries))?
+            reduce_uncommitted_size(mut node, payloads_size(message.entries))
+        }
+        return
+    }
+    if message_type is .MsgVote || message_type is .MsgPreVote {
+        let from = message.from_id ?? NONE
+        let can_vote = node.vote == from || (node.vote == NONE && node.lead == NONE) || (message_type is .MsgPreVote && message_term > node.term)
+        let candidate = EntryId { term: message.log_term ?? 0, index: message.index ?? 0 }
+        if can_vote && node.raft_log.is_up_to_date(candidate)? {
+            let response_type = vote_response_type(message_type)?
+            node.send(move raft.raftpb.Message {
+                to_id: message.from_id,
+                term: message.term,
+                message_type: .Some(response_type),
+            })?
+            if message_type is .MsgVote {
+                node.election_elapsed = 0
+                node.vote = from
+            }
+        } else {
+            let response_type = vote_response_type(message_type)?
+            node.send(move raft.raftpb.Message {
+                to_id: message.from_id,
+                term: .Some(node.term),
+                message_type: .Some(response_type),
+                reject: .Some(true),
+            })?
+        }
+        return
+    }
+    match node.state {
+        .StateLeader => step_leader(mut node, move message)?
+        .StateCandidate | .StatePreCandidate => step_candidate(mut node, move message)?
+        .StateFollower => step_follower(mut node, move message)?
+        .Unknown { .. } => fail RaftError.Message { message: "unknown raft state" }
+    }
+}
+
+priv fn outcome_since<S: Storage>(node: Raft<S>, messages_start: u64, after_start: u64) -> StepOutcome {
+    StepOutcome {
+        messages: node.msgs.slice(messages_start, node.msgs.len()),
+        messages_after_append: node.msgs_after_append.slice(after_start, node.msgs_after_append.len()),
+    }
+}
+
+pub fn Raft.step<S: Storage>(mut node: Raft<S>, move message: Option<raft.raftpb.Message>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let messages_start = node.msgs.len()
+    let after_start = node.msgs_after_append.len()
+    step_inner(mut node, move message)?
+    outcome_since(node, messages_start, after_start)
+}
+
+priv fn tick_election<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    node.election_elapsed += 1
+    if node.promotable() && node.past_election_timeout() {
+        node.election_elapsed = 0
+        step_inner(mut node, .Some(raft.raftpb.Message {
+            from_id: .Some(node.id),
+            message_type: .Some(.MsgHup),
+        }))?
+    }
+}
+
+priv fn tick_heartbeat<S: Storage>(mut node: Raft<S>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    node.heartbeat_elapsed += 1
+    node.election_elapsed += 1
+    if node.election_elapsed >= node.election_timeout {
+        node.election_elapsed = 0
+        if node.check_quorum {
+            step_inner(mut node, .Some(raft.raftpb.Message {
+                from_id: .Some(node.id),
+                message_type: .Some(.MsgCheckQuorum),
+            }))?
+        }
+        if node.state is .StateLeader && node.lead_transferee != NONE {
+            node.lead_transferee = NONE
+        }
+    }
+    if node.state != .StateLeader {
+        return
+    }
+    if node.heartbeat_elapsed >= node.heartbeat_timeout {
+        node.heartbeat_elapsed = 0
+        step_inner(mut node, .Some(raft.raftpb.Message {
+            from_id: .Some(node.id),
+            message_type: .Some(.MsgBeat),
+        }))?
+    }
+}
+
+pub fn Raft.tick<S: Storage>(mut node: Raft<S>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let messages_start = node.msgs.len()
+    let after_start = node.msgs_after_append.len()
+    if node.state is .StateLeader {
+        tick_heartbeat(mut node)?
+    } else {
+        tick_election(mut node)?
+    }
+    outcome_since(node, messages_start, after_start)
+}
+
+pub fn Raft.tick_quiesced<S: Storage>(mut node: Raft<S>) {
+    node.election_elapsed += 1
+}
+
+priv fn messages_canonical(messages: Vec<raft.raftpb.Message>) -> str {
+    let out = "["
+    for i in 0..messages.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(std.text.to_hex(raft.raftpb.Message.encode(messages[i])))
+    }
+    out.push("]")
+    out
+}
+
+priv fn read_only_option_canonical(option: ReadOnlyOption) -> str {
+    match option {
+        .ReadOnlySafe => "0"
+        .ReadOnlyLeaseBased => "1"
+        .Unknown { value } => std.text.show(value)
+    }
+}
+
+priv fn read_states_canonical(states: Vec<ReadState>) -> str {
+    let out = "["
+    for i in 0..states.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("${states[i].index}:")
+        out.push(std.text.to_hex(states[i].request_ctx))
+    }
+    out.push("]")
+    out
+}
+
+priv fn read_only_canonical(read_only: ReadOnly) -> str {
+    let option = read_only_option_canonical(read_only.option)
+    let ack_ids = read_only.acks.keys()
+    ack_ids.sort()
+    let acks = "["
+    for i in 0..ack_ids.len() {
+        if i > 0 {
+            acks.push(",")
+        }
+        let id = ack_ids[i]
+        acks.push("$id:${read_only.acks.lookup(id) ?? 0}")
+    }
+    acks.push("]")
+    let unconfirmed = "["
+    for i in 0..read_only.unconfirmed_reads.len() {
+        if i > 0 {
+            unconfirmed.push(",")
+        }
+        let request = read_only.unconfirmed_reads[i]
+        unconfirmed.push("${request.index}:")
+        unconfirmed.push(std.text.to_hex(raft.raftpb.Message.encode(request.request)))
+    }
+    unconfirmed.push("]")
+    let confirmed = read_only.confirmed_reads
+    "option=$option acks=$acks unconfirmed=$unconfirmed confirmed=$confirmed"
+}
+
+pub fn raft_canonical<S: Storage>(node: Raft<S>) -> str {
+    let status = node.status()
+    let hard = status.basic.hard_state
+    let soft = status.basic.soft_state
+    let term = hard.term ?? 0
+    let vote = hard.vote ?? 0
+    let state = state_type_number(soft.raft_state)
+    let tracker = raft.tracker.tracker_canonical(node.trk)
+    let log = raft_log_canonical(node.raft_log)
+    let messages = messages_canonical(node.msgs)
+    let after = messages_canonical(node.msgs_after_append)
+    let read_only_option = read_only_option_canonical(node.read_only.option)
+    let read_states = read_states_canonical(node.read_states)
+    let read_only = read_only_canonical(node.read_only)
+    let pending_reads = messages_canonical(node.pending_read_index_messages)
+    "id=${status.basic.id} term=$term vote=$vote state=$state lead=${soft.lead} lead_transferee=${status.basic.lead_transferee} is_learner=${node.is_learner} election_elapsed=${node.election_elapsed} heartbeat_elapsed=${node.heartbeat_elapsed} election_timeout=${node.election_timeout} heartbeat_timeout=${node.heartbeat_timeout} randomized_election_timeout=${node.randomized_election_timeout} pending_conf_index=${node.pending_conf_index} uncommitted_size=${node.uncommitted_size} max_msg_size=${node.max_msg_size} max_uncommitted_size=${node.max_uncommitted_size} check_quorum=${node.check_quorum} pre_vote=${node.pre_vote} read_only_option=$read_only_option disable_proposal_forwarding=${node.disable_proposal_forwarding} disable_conf_change_validation=${node.disable_conf_change_validation} step_down_on_removal=${node.step_down_on_removal} read_states=$read_states read_only=[$read_only] pending_reads=$pending_reads random_state=${node.random_state} random_buffer=${node.random_buffer} random_bytes_left=${node.random_bytes_left} tracker=[$tracker] log=[$log] msgs=$messages msgs_after_append=$after"
+}
+
+pub fn memory_raft_canonical(node: Raft<MemoryStorage>) -> str {
+    let base = raft_canonical(node)
+    let storage = memory_storage_canonical(node.raft_log.storage)
+    "$base storage=[$storage]"
+}

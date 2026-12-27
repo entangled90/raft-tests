@@ -1,0 +1,37 @@
+namespace raft.test_paths
+
+@derive(Copy, Eq)
+pub enum PathError {
+    RepositoryRootNotFound
+    ReferenceCheckoutMissing
+}
+
+impl std.Show for PathError {
+    fn show(value: Self, mut out: str) {
+        match value {
+            .RepositoryRootNotFound => out.push("repository root not found")
+            .ReferenceCheckoutMissing => out.push("reference fixture missing; run bash reference/fetch.sh")
+        }
+    }
+}
+
+priv fn repository_path(relative: str) -> str needs { std.sys.Fs } fails { PathError, std.sys.IoError } {
+    let prefix = ""
+    for _ in 0..64 {
+        let marker = std.path.join(prefix, "workspace.blood")
+        if std.sys.Fs.exists(marker)? {
+            return std.path.join(prefix, relative)
+        }
+        prefix = std.path.join("..", prefix)
+    }
+    fail .RepositoryRootNotFound
+}
+
+pub fn read_repository_text(relative: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { PathError, std.sys.IoError, std.Malformed } {
+    let path = repository_path(relative)?
+    if relative.starts_with("reference/etcd-raft/") && !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("reference fixture missing; run bash reference/fetch.sh")
+        fail .ReferenceCheckoutMissing
+    }
+    std.sys.Fs.read_text(path)?
+}

@@ -1,0 +1,64 @@
+namespace raft.trace_execution
+
+test "execution tracing is disabled by default" {
+    let raw = raft.RawNode.new(config(false)?)?
+    let _ = raw.campaign()?
+    assert raw.take_trace_events().is_empty()
+}
+
+test "draining execution events clears the ordered buffer" {
+    let raw = raft.RawNode.new(config(true)?)?
+    let initial = raw.take_trace_events()
+    assert initial.len() == 3
+    assert initial[0].name is .InitState
+    assert initial[1].name is .ApplyConfChange
+    assert initial[2].name is .BecomeFollower
+    assert raw.take_trace_events().is_empty()
+}
+
+test "single node execution traces are deterministic and cover Ready and replication" {
+    provide { raft.TraceLogger.NDJSON } {
+        let first = single_ndjson()?
+        let second = single_ndjson()?
+        assert first == second
+        let lines = first.lines()
+        assert lines.len() == single_events()?.len()
+        assert first.contains("\"name\":\"BecomeCandidate\"")
+        assert first.contains("\"name\":\"BecomeLeader\"")
+        assert first.contains("\"name\":\"Replicate\"")
+        assert first.contains("\"name\":\"Ready\"")
+        assert first.contains("\"name\":\"SendRequestVoteResponse\"")
+        assert first.contains("\"name\":\"ReceiveAppendEntriesResponse\"")
+    }
+}
+
+test "three node execution traces are deterministic and cover election replication and commit" {
+    provide { raft.TraceLogger.NDJSON } {
+        let first = cluster_ndjson()?
+        let second = cluster_ndjson()?
+        assert first == second
+        assert first.lines().len() == cluster_events()?.len()
+        assert first.contains("\"nid\":\"2\"")
+        assert first.contains("\"nid\":\"3\"")
+        assert first.contains("\"name\":\"SendRequestVoteRequest\"")
+        assert first.contains("\"name\":\"ReceiveRequestVoteRequest\"")
+        assert first.contains("\"name\":\"SendAppendEntriesRequest\"")
+        assert first.contains("\"name\":\"ReceiveAppendEntriesRequest\"")
+        assert first.contains("\"name\":\"BecomeLeader\"")
+        assert first.contains("\"name\":\"Commit\"")
+    }
+}
+
+test "confchange execution traces cover proposal and committed application" {
+    provide { raft.TraceLogger.NDJSON } {
+        let first = confchange_ndjson()?
+        let second = confchange_ndjson()?
+        assert first == second
+        assert first.lines().len() == confchange_events()?.len()
+        assert first.contains("\"name\":\"ChangeConf\"")
+        assert first.contains("\"action\":\"AddNewServer\"")
+        assert first.contains("\"nid\":\"2\"")
+        assert first.contains("\"newconf\":[\"1\",\"2\"]")
+        assert first.contains("\"name\":\"ApplyConfChange\"")
+    }
+}

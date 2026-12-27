@@ -1,0 +1,4 @@
+Package {
+    name: "raft"
+    deps: [Dep { name: "proto", caps: [] }]
+}

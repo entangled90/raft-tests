@@ -1,0 +1,225 @@
+namespace raft
+
+test "storage term matches every upstream compacted available and unavailable case" {
+    let cases: Vec<(u64, u64, Option<LogError>)> = [
+        (2, 0, .Some(.Compacted)),
+        (3, 3, .None),
+        (4, 4, .None),
+        (5, 5, .None),
+        (6, 0, .Some(.Unavailable)),
+    ]
+    for case in cases {
+        let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+        let outcome: (u64, Option<LogError>) = try {
+            let term = storage.term(case.0)?
+            (term, .None)
+        } catch { error => (0, .Some(error)) }
+        assert outcome.0 == case.1
+        assert outcome.1 == case.2
+    }
+}
+
+test "storage entries matches upstream ranges and protobuf size limits" {
+    let ents = test_entries(3, [3, 4, 5, 6])
+    let size4 = entry_encoding_size(ents[1])
+    let size5 = entry_encoding_size(ents[2])
+    let size6 = entry_encoding_size(ents[3])
+    let cases: Vec<(u64, u64, u64, Vec<raft.raftpb.Entry>, Option<LogError>)> = [
+        (2, 6, std.u64.MAX, [], .Some(.Compacted)),
+        (3, 4, std.u64.MAX, [], .Some(.Compacted)),
+        (4, 5, std.u64.MAX, test_entries(4, [4]), .None),
+        (4, 6, std.u64.MAX, test_entries(4, [4, 5]), .None),
+        (4, 7, std.u64.MAX, test_entries(4, [4, 5, 6]), .None),
+        (4, 7, 0, test_entries(4, [4]), .None),
+        (4, 7, size4 + size5, test_entries(4, [4, 5]), .None),
+        (4, 7, size4 + size5 + size6 / 2, test_entries(4, [4, 5]), .None),
+        (4, 7, size4 + size5 + size6 - 1, test_entries(4, [4, 5]), .None),
+        (4, 7, size4 + size5 + size6, test_entries(4, [4, 5, 6]), .None),
+    ]
+    for case in cases {
+        let storage = MemoryStorage { ents: ents.clone() }
+        let outcome: (Vec<raft.raftpb.Entry>, Option<LogError>) = try {
+            let entries = storage.entries(case.0, case.1, case.2)?
+            (entries, .None)
+        } catch { error => ([], .Some(error)) }
+        assert_test_entries(outcome.0, case.3)
+        assert outcome.1 == case.4
+    }
+}
+
+test "storage first and last indexes track append and compaction" {
+    let last_storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    assert last_storage.last_index() == 5
+    last_storage.append(test_entries(6, [5]))?
+    assert last_storage.last_index() == 6
+
+    let first_storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    assert first_storage.first_index() == 4
+    first_storage.compact(4)?
+    assert first_storage.first_index() == 5
+}
+
+test "storage compact matches every upstream boundary" {
+    let cases: Vec<(u64, u64, u64, u64, Option<LogError>)> = [
+        (2, 3, 3, 3, .Some(.Compacted)),
+        (3, 3, 3, 3, .Some(.Compacted)),
+        (4, 4, 4, 2, .None),
+        (5, 5, 5, 1, .None),
+    ]
+    for case in cases {
+        let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+        let error: Option<LogError> = try {
+            storage.compact(case.0)?
+            .None
+        } catch { failure => .Some(failure) }
+        assert error == case.4
+        assert entry_index(storage.ents[0]) == case.1
+        assert entry_term(storage.ents[0]) == case.2
+        assert storage.ents.len() == case.3
+    }
+    let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    let out_of_bounds: Option<LogError> = try {
+        storage.compact(6)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert out_of_bounds == .Some(.CompactOutOfBounds { index: 6, last: 5 })
+}
+
+test "storage create snapshot matches upstream indexes terms conf state and data" {
+    let conf_state = test_conf_state([1, 2, 3])
+    let data: Option<Vec<u8>> = .Some(std.bytes.of_str("data"))
+    for index in 4..6 {
+        let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+        let snapshot = storage.create_snapshot(index, .Some(conf_state.clone()), data)?
+        assert snapshot.data == data
+        if snapshot.metadata is .Some(metadata) {
+            assert metadata.index == .Some(index)
+            assert metadata.term == .Some(index)
+            assert metadata.conf_state == .Some(conf_state.clone())
+        } else {
+            assert false
+        }
+        assert storage.snapshot() == raft.raftpb.ensure_snapshot(.Some(snapshot))
+    }
+    let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    let stale: Option<LogError> = try {
+        storage.create_snapshot(0, .None, .None)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert stale == .Some(.SnapOutOfDate)
+    let out_of_bounds: Option<LogError> = try {
+        storage.create_snapshot(6, .None, .None)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert out_of_bounds == .Some(.SnapshotOutOfBounds { index: 6, last: 5 })
+}
+
+test "storage append matches every upstream truncation and replacement case" {
+    let cases: Vec<(Vec<raft.raftpb.Entry>, Vec<raft.raftpb.Entry>)> = [
+        (test_entries(1, [1, 2]), test_entries(3, [3, 4, 5])),
+        (test_entries(3, [3, 4, 5]), test_entries(3, [3, 4, 5])),
+        (test_entries(3, [3, 6, 6]), test_entries(3, [3, 6, 6])),
+        (test_entries(3, [3, 4, 5, 5]), test_entries(3, [3, 4, 5, 5])),
+        (test_entries(2, [3, 3, 5]), test_entries(3, [3, 5])),
+        (test_entries(4, [5]), test_entries(3, [3, 5])),
+        (test_entries(6, [5]), test_entries(3, [3, 4, 5, 5])),
+    ]
+    for case in cases {
+        let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+        storage.append(case.0)?
+        assert_test_entries(storage.ents, case.1)
+    }
+    let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    let missing: Option<LogError> = try {
+        storage.append(test_entries(7, [5]))?
+        .None
+    } catch { failure => .Some(failure) }
+    assert missing == .Some(.MissingEntry { last: 5, append_at: 7 })
+}
+
+test "storage apply snapshot handles normal stale and bootstrap cases" {
+    let conf_state = test_conf_state([1, 2, 3])
+    let storage = MemoryStorage.new()
+    let snapshot = raft.raftpb.Snapshot {
+        data: .Some(std.bytes.of_str("data")),
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(conf_state.clone()),
+            index: .Some(4),
+            term: .Some(4),
+        }),
+    }
+    storage.apply_snapshot(snapshot)?
+    assert storage.snapshot() == raft.raftpb.ensure_snapshot(.Some(snapshot))
+    assert storage.initial_state().1 == raft.raftpb.ensure_conf_state(.Some(conf_state))
+    assert storage.first_index() == 5
+    assert storage.last_index() == 4
+    let stale: Option<LogError> = try {
+        storage.apply_snapshot(test_snapshot(3, 3))?
+        .None
+    } catch { failure => .Some(failure) }
+    assert stale == .Some(.SnapOutOfDate)
+
+    let bootstrap = MemoryStorage.new()
+    let bootstrap_snapshot = raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(test_conf_state([1, 2, 3])),
+        }),
+    }
+    bootstrap.apply_snapshot(bootstrap_snapshot)?
+    assert bootstrap.first_index() == 1
+    assert bootstrap.last_index() == 0
+}
+
+test "storage initial state hard state and snapshot results own their values" {
+    let storage = MemoryStorage.new()
+    let initial = storage.initial_state()
+    assert initial.0 is .None
+    assert initial.1 == raft.raftpb.ensure_conf_state(.None)
+    let hard_state = raft.raftpb.HardState { term: .Some(7), vote: .Some(3), commit: .Some(9) }
+    storage.set_hard_state(.Some(hard_state.clone()))
+    let initial = storage.initial_state()
+    assert initial.0 == .Some(hard_state)
+    let snapshot = storage.snapshot()
+    assert snapshot == raft.raftpb.ensure_snapshot(.None)
+}
+
+test "storage entries rejects inverted and out of bounds ranges without trapping" {
+    let storage = MemoryStorage { ents: test_entries(3, [3, 4, 5]) }
+    let out_of_bounds: Option<LogError> = try {
+        storage.entries(4, 7, std.u64.MAX)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert out_of_bounds == .Some(.EntriesOutOfBounds { hi: 7, last: 5 })
+    let inverted: Option<LogError> = try {
+        storage.entries(4, 3, std.u64.MAX)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert inverted == .Some(.InvalidSlice { lo: 4, hi: 3 })
+    let dummy = MemoryStorage.new()
+    let unavailable: Option<LogError> = try {
+        dummy.entries(1, 1, std.u64.MAX)?
+        .None
+    } catch { failure => .Some(failure) }
+    assert unavailable == .Some(.Unavailable)
+}
+
+test "limit size returns the longest prefix and always at least one entry" {
+    let entries = test_entries(4, [4, 5, 6])
+    let first = entry_encoding_size(entries[0])
+    let second = entry_encoding_size(entries[1])
+    let third = entry_encoding_size(entries[2])
+    let cases: Vec<(u64, u64)> = [
+        (std.u64.MAX, 3),
+        (0, 1),
+        (first + second, 2),
+        (first + second + third / 2, 2),
+        (first + second + third - 1, 2),
+        (first + second + third, 3),
+    ]
+    for case in cases {
+        let limited = limit_size(entries, case.0)
+        assert limited.len() == case.1
+        assert limited.len() == 1 || ents_size(limited) <= case.0
+    }
+    assert limit_size([], 0).is_empty()
+}

@@ -1,0 +1,57 @@
+namespace raft
+
+pub fn bench_config(peers: Vec<u64>) -> Config<MemoryStorage> fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers.clone(), auto_leave: .Some(false) }),
+        }),
+    })?
+    Config {
+        id: 1,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+}
+
+pub fn stabilize_bench(mut raw: RawNode<MemoryStorage>) -> u64 fails { RawNodeError, RaftError, LogError, raft.tracker.TrackerError } {
+    let applied: u64 = 0
+    while raw.has_ready()? {
+        let ready = raw.ready()?
+        if !ready.committed_entries.is_empty() {
+            applied = ready.committed_entries[ready.committed_entries.len() - 1].index ?? 0
+        }
+        raw.raft.raft_log.storage.append(ready.entries)?
+        for i in 0..ready.messages.len() {
+            let message = ready.messages[i].clone()
+            let message_type = message.message_type ?? .MsgHup
+            if message_type is .MsgVote {
+                let _ = raw.step(raft.raftpb.Message {
+                    to_id: message.from_id,
+                    from_id: message.to_id,
+                    term: message.term,
+                    message_type: .Some(.MsgVoteResp),
+                })?
+            } else if message_type is .MsgApp {
+                let index = if message.entries.is_empty() {
+                    message.index ?? 0
+                } else {
+                    message.entries[message.entries.len() - 1].index ?? 0
+                }
+                let _ = raw.step(raft.raftpb.Message {
+                    to_id: message.from_id,
+                    from_id: message.to_id,
+                    term: message.term,
+                    message_type: .Some(.MsgAppResp),
+                    index: .Some(index),
+                })?
+            }
+        }
+        raw.advance(ready)?
+    }
+    applied
+}

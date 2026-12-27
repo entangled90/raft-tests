@@ -1,0 +1,30 @@
+namespace raft.m5_driver
+
+priv fn directive_error(text: str) -> Option<raft.quorum_fixture.FixtureError> {
+    try {
+        let _ = parse_directive(text)?
+        .None
+    } catch {
+        failure => .Some(failure)
+    }
+}
+
+test "M5 directive parser accepts exact commands and boolean arguments" {
+    assert parse_directive("simple")? == .Simple
+    assert parse_directive("enter-joint")? == .EnterJoint { auto_leave: false }
+    assert parse_directive("enter-joint autoleave=true")? == .EnterJoint { auto_leave: true }
+    assert parse_directive("enter-joint autoleave=false")? == .EnterJoint { auto_leave: false }
+    assert parse_directive("leave-joint")? == .LeaveJoint
+    assert parse_directive("future-command autoleave=true")? == .Unknown
+}
+
+test "M5 directive parser rejects malformed and unknown arguments" {
+    assert directive_error("enter-joint autoleave=truejunk") == .Some(.MalformedArgument)
+    assert directive_error("enter-joint autoleave=") == .Some(.MalformedArgument)
+    assert directive_error("enter-joint autoleave=true autoleave=false") == .Some(.MalformedArgument)
+    assert directive_error("enter-joint autoleave") == .Some(.UnknownArgument)
+    assert directive_error("enter-joint autoleavee=true") == .Some(.UnknownArgument)
+    assert directive_error("enter-joint autoleave=true extra") == .Some(.UnknownArgument)
+    assert directive_error("simple autoleave=true") == .Some(.UnknownArgument)
+    assert directive_error("leave-joint autoleave=true") == .Some(.UnknownArgument)
+}

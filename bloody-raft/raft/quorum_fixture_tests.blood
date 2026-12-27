@@ -1,0 +1,87 @@
+namespace raft.quorum_fixture
+
+priv fn check_fixture(path: str, expected_cases: u64) needs { std.sys.Host } fails { FixtureError, raft.test_paths.PathError, std.sys.IoError, std.Malformed } {
+    let text = raft.test_paths.read_repository_text(path)?
+    let cases = parse_fixture(text)?
+    assert cases.len() == expected_cases
+    for case in cases {
+        assert case.input.len() == 0
+        assert case.expected.len() > 0
+        let actual = execute(case.directive)?
+        let expected = std.text.join(case.expected, "\n")
+        expected.push("\n")
+        assert actual == expected
+    }
+}
+
+test "unchanged upstream majority commit fixture replays all cases" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/quorum/testdata/majority_commit.txt", 16)?
+    }
+}
+
+test "unchanged upstream majority vote fixture replays all cases" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/quorum/testdata/majority_vote.txt", 22)?
+    }
+}
+
+test "unchanged upstream joint commit fixture replays all cases" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/quorum/testdata/joint_commit.txt", 50)?
+    }
+}
+
+test "unchanged upstream joint vote fixture replays all cases" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/quorum/testdata/joint_vote.txt", 39)?
+    }
+}
+
+priv fn execution_error(directive: str) -> Option<FixtureError> {
+    try {
+        execute(directive)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+}
+
+test "fixture parser rejects malformed and mismatched inputs" {
+    assert execution_error("vote cfg=(1) votes=(y,n)") == .Some(.InputLengthMismatch)
+    assert execution_error("committed cfg=(1) idx=(0)") == .Some(.ZeroIndex)
+    assert execution_error("vote cfg=(1) votes=(x)") == .Some(.InvalidVote)
+    assert execution_error("vote cfg=(1) unknown=(y)") == .Some(.UnknownArgument)
+    assert execution_error("unknown cfg=(1)") == .Some(.UnsupportedCommand)
+    assert execution_error("vote cfg=(1 votes=(y)") == .Some(.MalformedArgument)
+    let joint_string = execute("string cfg=(16,0,2,16) cfgj=(2,3)")?
+    assert joint_string == "(0 2 10)&&(2 3)\n"
+    let zero_joint_string = execute("string cfg=(1,2) cfgj=zero")?
+    assert zero_joint_string == "(1 2)\n"
+    let present_zero = execute("committed-any cfg=(1) idx=(0)")?
+    assert present_zero == "     idx\n>      0    (id=1)\n0\n"
+    let missing_zero = execute("committed-any cfg=(1) idx=(_)")?
+    assert missing_zero == "     idx\n?      0    (id=1)\n0\n"
+}
+
+test "fifty thousand fixed-seed quick cases match the alternative commit computation" {
+    let state: u64 = 5489
+    for _ in 0..50000 {
+        let n = raft.deterministic.next(mut state) % 10
+        let permutation = raft.deterministic.permutation(mut state, 2 * n, 0)
+        let ids: Vec<u64> = []
+        let acknowledgements: Map<u64, u64> = Map.new()
+        for i in 0..n {
+            let id = permutation[i]
+            ids.push(id)
+            let index = raft.deterministic.next(mut state) % n
+            if raft.deterministic.next(mut state) % 4 != 0 {
+                acknowledgements.insert(id, index)
+            }
+        }
+        let config = raft.quorum.MajorityConfig.new(ids)
+        let actual = config.committed_index(acknowledgements)
+        let alternative = alternative_committed_index(config, acknowledgements)
+        assert actual == alternative
+    }
+}

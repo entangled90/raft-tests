@@ -1,0 +1,678 @@
+namespace raft.m6_oracle
+
+@derive(Eq)
+pub enum M6OracleError {
+    Message { message: str }
+}
+
+impl std.Show for M6OracleError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Message { message } => out.push(message)
+        }
+    }
+}
+
+priv fn config(id: u64, peers: Vec<u64>, pre_vote: bool) -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers.clone(), auto_leave: .Some(false) }),
+        }),
+    })?
+    raft.Config {
+        id,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        pre_vote,
+        random_seed: 5489,
+    }
+}
+
+priv fn new_node(id: u64, peers: Vec<u64>, pre_vote: bool) -> raft.Raft<raft.MemoryStorage> fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    raft.Raft.new(config(id, peers, pre_vote)?)?
+}
+
+priv fn clear_messages(mut node: raft.Raft<raft.MemoryStorage>) {
+    node.msgs = []
+    node.msgs_after_append = []
+}
+
+priv fn emit(mut out: str, ordinal: u64, operation: str, node: raft.Raft<raft.MemoryStorage>) {
+    let state = raft.memory_raft_canonical(node)
+    out.push("op=$ordinal operation=$operation\n$state\n")
+}
+
+priv fn emit_error(mut out: str, ordinal: u64, operation: str, error: str, node: raft.Raft<raft.MemoryStorage>) {
+    let state = raft.memory_raft_canonical(node)
+    out.push("op=$ordinal operation=$operation\nerror=$error\n$state\n")
+}
+
+priv fn single_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=single\nseed=5489\n"
+    let node = new_node(1, [1], false)?
+    emit(mut out, 1, "new", node)
+    let campaign = node.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    emit(mut out, 2, "campaign", node)
+    let vote_response = campaign.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let won = node.step(.Some(vote_response))?
+    emit(mut out, 3, "self_vote", node)
+    let append_response = won.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let _ = node.step(.Some(append_response))?
+    emit(mut out, 4, "self_append_ack", node)
+    out
+}
+
+priv fn prevote_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=prevote\nseed=5489\n"
+    let node = new_node(1, [1], true)?
+    emit(mut out, 1, "new", node)
+    let pre = node.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    emit(mut out, 2, "pre_campaign", node)
+    let pre_response = pre.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let election = node.step(.Some(pre_response))?
+    emit(mut out, 3, "self_pre_vote", node)
+    let vote_response = election.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let _ = node.step(.Some(vote_response))?
+    emit(mut out, 4, "self_vote", node)
+    out
+}
+
+priv fn cluster_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=cluster\nseed=5489\n"
+    let node = new_node(1, [1, 2, 3], false)?
+    emit(mut out, 1, "new", node)
+    let campaign = node.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    emit(mut out, 2, "campaign", node)
+    let vote_response = campaign.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let _ = node.step(.Some(vote_response))?
+    emit(mut out, 3, "self_vote", node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgVoteResp), term: .Some(1), from_id: .Some(2),
+    }))?
+    emit(mut out, 4, "quorum_vote", node)
+    clear_messages(mut node)
+    let _ = node.tick()?
+    emit(mut out, 5, "heartbeat_tick", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgHeartbeatResp), term: .Some(1), from_id: .Some(2),
+    }))?
+    emit(mut out, 6, "heartbeat_response", node)
+    clear_messages(mut node)
+
+    let follower = new_node(2, [1, 2, 3], false)?
+    emit(mut out, 7, "new_follower", follower)
+    let _ = follower.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgApp),
+        term: .Some(1),
+        from_id: .Some(1),
+        index: .Some(0),
+        log_term: .Some(0),
+        entries: [raft.raftpb.Entry { index: .Some(1), term: .Some(1) }],
+        commit: .Some(0),
+    }))?
+    emit(mut out, 8, "follower_append", follower)
+    out
+}
+
+priv fn errors_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=errors\nseed=5489\n"
+    let leader = new_node(1, [1, 2, 3], false)?
+    emit(mut out, 1, "new_leader", leader)
+    leader.become_candidate()?
+    leader.become_leader()?
+    clear_messages(mut leader)
+    emit(mut out, 2, "leader", leader)
+    let _ = leader.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    clear_messages(mut leader)
+    let proposal_error = try {
+        leader.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("drop")) }],
+        }))?
+        ""
+    } catch {
+        raft.RaftError.ProposalDropped => "raft proposal dropped"
+        failure => fail failure
+    }
+    emit_error(mut out, 3, "proposal_dropped", proposal_error, leader)
+
+    let follower = new_node(2, [1, 2, 3], false)?
+    emit(mut out, 4, "new_follower", follower)
+    let follower_error = try {
+        follower.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("drop")) }],
+        }))?
+        ""
+    } catch {
+        raft.RaftError.ProposalDropped => "raft proposal dropped"
+        failure => fail failure
+    }
+    emit_error(mut out, 5, "follower_proposal_dropped", follower_error, follower)
+    let nil_error = try {
+        follower.step(.None)?
+        ""
+    } catch {
+        raft.RaftError.Message { message } => message
+        failure => fail failure
+    }
+    emit_error(mut out, 6, "nil_message", nil_error, follower)
+    out
+}
+
+priv fn multi_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=multi\nseed=5489\n"
+    let one = new_node(1, [1, 2, 3], false)?
+    let two = new_node(2, [1, 2, 3], false)?
+    let three = new_node(3, [1, 2, 3], false)?
+    emit(mut out, 1, "new_one", one)
+    emit(mut out, 2, "new_two", two)
+    emit(mut out, 3, "new_three", three)
+    let _ = one.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    emit(mut out, 4, "campaign", one)
+    let vote_two = one.msgs[0].clone()
+    let vote_three = one.msgs[1].clone()
+    let self_vote = one.msgs_after_append[0].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(vote_two))?
+    emit(mut out, 5, "vote_two", two)
+    let two_vote_response = two.msgs_after_append[0].clone()
+    clear_messages(mut two)
+    let _ = three.step(.Some(vote_three))?
+    emit(mut out, 6, "vote_three", three)
+    clear_messages(mut three)
+    let _ = one.step(.Some(self_vote))?
+    let _ = one.step(.Some(two_vote_response))?
+    emit(mut out, 7, "leader", one)
+    let append_two = one.msgs[0].clone()
+    let append_three = one.msgs[1].clone()
+    let self_append = one.msgs_after_append[one.msgs_after_append.len() - 1].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(append_two))?
+    emit(mut out, 8, "follower_two_append", two)
+    let two_append_response = two.msgs_after_append[0].clone()
+    clear_messages(mut two)
+    let _ = three.step(.Some(append_three))?
+    emit(mut out, 9, "follower_three_append", three)
+    let three_append_response = three.msgs_after_append[0].clone()
+    clear_messages(mut three)
+    let _ = one.step(.Some(self_append))?
+    let _ = one.step(.Some(two_append_response))?
+    emit(mut out, 10, "leader_commit", one)
+    let commit_two = one.msgs[0].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(commit_two))?
+    emit(mut out, 11, "follower_two_commit", two)
+    clear_messages(mut two)
+    let _ = one.step(.Some(three_append_response))?
+    emit(mut out, 12, "leader_three_ack", one)
+    let commit_three = one.msgs[0].clone()
+    clear_messages(mut one)
+    let _ = three.step(.Some(commit_three))?
+    emit(mut out, 13, "follower_three_commit", three)
+    clear_messages(mut three)
+    let _ = one.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("x")) }],
+    }))?
+    emit(mut out, 14, "proposal", one)
+    let proposal_two = one.msgs[0].clone()
+    let proposal_three = one.msgs[1].clone()
+    let self_proposal = one.msgs_after_append[one.msgs_after_append.len() - 1].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(proposal_two))?
+    emit(mut out, 15, "follower_two_proposal", two)
+    let two_proposal_response = two.msgs_after_append[0].clone()
+    clear_messages(mut two)
+    let _ = three.step(.Some(proposal_three))?
+    emit(mut out, 16, "follower_three_proposal", three)
+    let three_proposal_response = three.msgs_after_append[0].clone()
+    clear_messages(mut three)
+    let _ = one.step(.Some(self_proposal))?
+    let _ = one.step(.Some(two_proposal_response))?
+    emit(mut out, 17, "proposal_commit", one)
+    let proposal_commit_two = one.msgs[0].clone()
+    let proposal_commit_three = one.msgs[1].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(proposal_commit_two))?
+    emit(mut out, 18, "follower_two_proposal_commit", two)
+    clear_messages(mut two)
+    let _ = three.step(.Some(proposal_commit_three))?
+    emit(mut out, 19, "follower_three_proposal_commit", three)
+    clear_messages(mut three)
+    let _ = one.step(.Some(three_proposal_response))?
+    emit(mut out, 20, "leader_three_proposal_ack", one)
+    out
+}
+
+priv fn flow_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=flow\nseed=5489\n"
+    let node = new_node(1, [1, 2], false)?
+    emit(mut out, 1, "new", node)
+    node.become_candidate()?
+    node.become_leader()?
+    clear_messages(mut node)
+    node.trk.max_inflight = 3
+    for id in [1u64, 2] {
+        let progress = node.trk.progress.get_cloned(id) ?? fail raft.RaftError.Message { message: "missing progress" }
+        progress.inflights = raft.tracker.Inflights.new(3, std.u64.MAX)
+        node.trk.progress.insert(id, progress)
+    }
+    let progress = node.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.become_replicate()
+    node.trk.progress.insert(2, progress)
+    emit(mut out, 2, "flow_setup", node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+    }))?
+    emit(mut out, 3, "proposal_one", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+    }))?
+    emit(mut out, 4, "proposal_two", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+    }))?
+    emit(mut out, 5, "proposal_three", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+    }))?
+    emit(mut out, 6, "flow_full", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgAppResp), from_id: .Some(2), index: .Some(2),
+    }))?
+    emit(mut out, 7, "flow_move", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgAppResp), from_id: .Some(2), index: .Some(1),
+    }))?
+    emit(mut out, 8, "flow_stale", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgHeartbeatResp), from_id: .Some(2),
+    }))?
+    emit(mut out, 9, "heartbeat_probe", node)
+    out
+}
+
+priv fn transfer_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=transfer\nseed=5489\n"
+    let immediate = new_node(1, [1, 2, 3], false)?
+    emit(mut out, 1, "new", immediate)
+    immediate.become_candidate()?
+    immediate.become_leader()?
+    clear_messages(mut immediate)
+    emit(mut out, 2, "leader", immediate)
+    let progress = immediate.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.r#match = 1
+    progress.next = 2
+    immediate.trk.progress.insert(2, progress)
+    emit(mut out, 3, "transfer_setup", immediate)
+    let _ = immediate.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    emit(mut out, 4, "transfer_start", immediate)
+    clear_messages(mut immediate)
+    let _ = immediate.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    emit(mut out, 5, "transfer_duplicate", immediate)
+    immediate.election_elapsed = immediate.election_timeout - 1
+    let _ = immediate.tick()?
+    emit(mut out, 6, "transfer_timeout", immediate)
+    clear_messages(mut immediate)
+    let progress = immediate.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.r#match = 1
+    progress.next = 2
+    immediate.trk.progress.insert(2, progress)
+    let _ = immediate.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    emit(mut out, 7, "transfer_restart", immediate)
+    clear_messages(mut immediate)
+    let _ = immediate.apply_conf_change(raft.raftpb.ConfChangeV2 {
+        changes: [raft.raftpb.ConfChangeSingle {
+            change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(2),
+        }],
+    })?
+    emit(mut out, 8, "transfer_removed", immediate)
+    clear_messages(mut immediate)
+    let _ = immediate.apply_conf_change(raft.raftpb.ConfChangeV2 {
+        changes: [raft.raftpb.ConfChangeSingle {
+            change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2),
+        }],
+    })?
+    emit(mut out, 9, "learner_setup", immediate)
+    clear_messages(mut immediate)
+    let _ = immediate.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    emit(mut out, 10, "learner_transfer", immediate)
+
+    let slow = new_node(1, [1, 2, 3], false)?
+    emit(mut out, 11, "new_slow", slow)
+    slow.become_candidate()?
+    slow.become_leader()?
+    clear_messages(mut slow)
+    emit(mut out, 12, "slow_leader", slow)
+    let _ = slow.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgTransferLeader), from_id: .Some(2),
+    }))?
+    emit(mut out, 13, "slow_start", slow)
+    clear_messages(mut slow)
+    let _ = slow.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgAppResp), from_id: .Some(2), index: .Some(1),
+    }))?
+    emit(mut out, 14, "slow_complete", slow)
+    out
+}
+
+priv fn membership_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=membership\nseed=5489\n"
+    let node = new_node(1, [1], false)?
+    emit(mut out, 1, "new", node)
+    node.become_candidate()?
+    node.become_leader()?
+    clear_messages(mut node)
+    emit(mut out, 2, "leader", node)
+    let change = raft.raftpb.ConfChange {
+        change_type: .Some(.ConfChangeAddNode),
+        node_id: .Some(2),
+    }
+    let _ = node.step(.Some(raft.conf_change_to_msg(.Some(.V1(change.clone())))))?
+    emit(mut out, 3, "conf_proposal", node)
+    clear_messages(mut node)
+    let second = raft.raftpb.ConfChange {
+        change_type: .Some(.ConfChangeAddNode),
+        node_id: .Some(3),
+    }
+    let _ = node.step(.Some(raft.conf_change_to_msg(.Some(.V1(second)))))?
+    emit(mut out, 4, "pending_conf_change", node)
+    clear_messages(mut node)
+    let _ = node.apply_conf_change(raft.raftpb.conf_change_v1_as_v2(change))?
+    emit(mut out, 5, "applied_conf_change", node)
+
+    let auto = new_node(1, [1], false)?
+    emit(mut out, 6, "new_auto", auto)
+    auto.become_candidate()?
+    auto.become_leader()?
+    clear_messages(mut auto)
+    emit(mut out, 7, "auto_leader", auto)
+    let enter = raft.raftpb.ConfChangeV2 {
+        transition: .Some(.ConfChangeTransitionJointImplicit),
+        changes: [raft.raftpb.ConfChangeSingle {
+            change_type: .Some(.ConfChangeAddLearnerNode),
+            node_id: .Some(2),
+        }],
+    }
+    let proposed = auto.step(.Some(raft.conf_change_to_msg(.Some(.V2(enter.clone())))))?
+    emit(mut out, 8, "joint_proposal", auto)
+    let append_response = proposed.messages_after_append[proposed.messages_after_append.len() - 1].clone()
+    clear_messages(mut auto)
+    let _ = auto.step(.Some(append_response))?
+    emit(mut out, 9, "joint_committed", auto)
+    clear_messages(mut auto)
+    let _ = auto.apply_conf_change(enter)?
+    emit(mut out, 10, "joint_applied", auto)
+    clear_messages(mut auto)
+    let entry = auto.raft_log.slice(2, 3, std.u64.MAX)?[0].clone()
+    let _ = auto.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgStorageApplyResp),
+        entries: [entry],
+    }))?
+    emit(mut out, 11, "auto_leave", auto)
+    clear_messages(mut auto)
+    let _ = auto.apply_conf_change(raft.raftpb.ConfChangeV2 {})?
+    emit(mut out, 12, "auto_leave_applied", auto)
+    out
+}
+
+priv fn snapshot_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=snapshot\nseed=5489\n"
+    let follower = new_node(2, [1, 2], false)?
+    emit(mut out, 1, "new_follower", follower)
+    let snapshot = raft.raftpb.Snapshot {
+        data: .Some(std.bytes.of_str("state")),
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(5),
+            term: .Some(4),
+            conf_state: .Some(raft.raftpb.ConfState { voters: [2, 1] }),
+        }),
+    }
+    let _ = follower.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgSnap), term: .Some(4), from_id: .Some(1), snapshot: .Some(snapshot.clone()),
+    }))?
+    emit(mut out, 2, "restore_snapshot", follower)
+    clear_messages(mut follower)
+    let _ = follower.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppendResp), snapshot: .Some(snapshot),
+    }))?
+    emit(mut out, 3, "applied_snapshot", follower)
+    clear_messages(mut follower)
+    let _ = follower.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgSnap), term: .Some(4), from_id: .Some(1),
+        snapshot: .Some(raft.raftpb.Snapshot {
+            metadata: .Some(raft.raftpb.SnapshotMetadata {
+                index: .Some(4), term: .Some(4),
+                conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+            }),
+        }),
+    }))?
+    emit(mut out, 4, "stale_snapshot", follower)
+
+    let leader = new_node(1, [1, 2], false)?
+    emit(mut out, 5, "new_leader", leader)
+    let leader_snapshot = raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(11), term: .Some(11),
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+        }),
+    }
+    let _ = leader.restore(leader_snapshot)?
+    emit(mut out, 6, "restore_for_leader", leader)
+    leader.become_candidate()?
+    leader.become_leader()?
+    clear_messages(mut leader)
+    emit(mut out, 7, "leader", leader)
+    let progress = leader.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.next = 1
+    progress.become_snapshot(11)
+    leader.trk.progress.insert(2, progress)
+    emit(mut out, 8, "snapshot_progress", leader)
+    let _ = leader.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgSnapStatus), from_id: .Some(2), reject: .Some(false),
+    }))?
+    emit(mut out, 9, "snapshot_success", leader)
+    clear_messages(mut leader)
+    let progress = leader.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.next = 1
+    progress.become_snapshot(11)
+    leader.trk.progress.insert(2, progress)
+    let _ = leader.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgSnapStatus), from_id: .Some(2), reject: .Some(true),
+    }))?
+    emit(mut out, 10, "snapshot_failure", leader)
+    clear_messages(mut leader)
+    let progress = leader.trk.progress.get_cloned(2) ?? fail raft.RaftError.Message { message: "missing progress" }
+    progress.next = 1
+    progress.become_snapshot(11)
+    leader.trk.progress.insert(2, progress)
+    let _ = leader.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgAppResp), from_id: .Some(2), index: .Some(11),
+    }))?
+    emit(mut out, 11, "snapshot_abort", leader)
+    out
+}
+
+priv fn read_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=read\nseed=5489\n"
+    let node = new_node(1, [1, 2, 3], false)?
+    emit(mut out, 1, "new", node)
+    let campaign = node.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    emit(mut out, 2, "campaign", node)
+    let self_vote = campaign.messages_after_append[0].clone()
+    clear_messages(mut node)
+    let _ = node.step(.Some(self_vote))?
+    emit(mut out, 3, "self_vote", node)
+    clear_messages(mut node)
+    let won = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgVoteResp), term: .Some(1), from_id: .Some(2),
+    }))?
+    emit(mut out, 4, "leader", node)
+    let append_response = won.messages_after_append[won.messages_after_append.len() - 1].clone()
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgReadIndex),
+        from_id: .Some(1),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("pending")) }],
+    }))?
+    emit(mut out, 5, "pending_read", node)
+    let _ = node.step(.Some(append_response))?
+    emit(mut out, 6, "self_append_ack", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgAppResp), term: .Some(1), from_id: .Some(2), index: .Some(1),
+    }))?
+    emit(mut out, 7, "quorum_commit_release", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgHeartbeatResp), term: .Some(1), from_id: .Some(2),
+        context: .Some([1, 0, 0, 0, 0, 0, 0, 0]),
+    }))?
+    emit(mut out, 8, "local_read_confirmed", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgReadIndex),
+        from_id: .Some(2),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("remote")) }],
+    }))?
+    emit(mut out, 9, "remote_read", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgHeartbeatResp), term: .Some(1), from_id: .Some(2),
+        context: .Some([2, 0, 0, 0, 0, 0, 0, 0]),
+    }))?
+    emit(mut out, 10, "remote_read_confirmed", node)
+    out
+}
+
+priv fn terms_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=terms\nseed=5489\n"
+    let node = new_node(1, [1, 2], false)?
+    emit(mut out, 1, "new", node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgPreVote), term: .Some(3), from_id: .Some(2), index: .Some(0), log_term: .Some(0),
+    }))?
+    emit(mut out, 2, "future_pre_vote", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgVote), term: .Some(3), from_id: .Some(2), index: .Some(0), log_term: .Some(0),
+    }))?
+    emit(mut out, 3, "higher_vote", node)
+    clear_messages(mut node)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgPreVote), term: .Some(2), from_id: .Some(2),
+    }))?
+    emit(mut out, 4, "stale_pre_vote", node)
+    clear_messages(mut node)
+
+    let leased = new_node(1, [1, 2], false)?
+    leased.check_quorum = true
+    leased.term = 2
+    leased.lead = 2
+    leased.election_elapsed = 0
+    emit(mut out, 5, "leased_setup", leased)
+    let _ = leased.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgVote), term: .Some(3), from_id: .Some(2), index: .Some(0), log_term: .Some(0),
+    }))?
+    emit(mut out, 6, "lease_ignores_vote", leased)
+    let _ = leased.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgVote), term: .Some(3), from_id: .Some(2), index: .Some(0), log_term: .Some(0),
+        context: .Some(std.bytes.of_str("CampaignTransfer")),
+    }))?
+    emit(mut out, 7, "transfer_context_force", leased)
+    out
+}
+
+priv fn random_scenario() -> str fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m6-v1\nscenario=random\nseed=5489\n"
+    let node = new_node(1, [1], false)?
+    emit(mut out, 1, "new", node)
+    for i in 0..32 {
+        node.reset_randomized_election_timeout()
+        emit(mut out, i + 2, "reset_timeout", node)
+    }
+    out
+}
+
+priv fn scenario_body(scenario: str) -> str fails { M6OracleError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError } {
+    if scenario == "single" {
+        single_scenario()?
+    } else if scenario == "prevote" {
+        prevote_scenario()?
+    } else if scenario == "cluster" {
+        cluster_scenario()?
+    } else if scenario == "errors" {
+        errors_scenario()?
+    } else if scenario == "multi" {
+        multi_scenario()?
+    } else if scenario == "flow" {
+        flow_scenario()?
+    } else if scenario == "transfer" {
+        transfer_scenario()?
+    } else if scenario == "membership" {
+        membership_scenario()?
+    } else if scenario == "snapshot" {
+        snapshot_scenario()?
+    } else if scenario == "read" {
+        read_scenario()?
+    } else if scenario == "terms" {
+        terms_scenario()?
+    } else if scenario == "random" {
+        random_scenario()?
+    } else {
+        fail M6OracleError.Message { message: "unknown scenario; expected single, prevote, cluster, errors, multi, flow, transfer, membership, snapshot, read, terms, or random" }
+    }
+}
+
+pub fn run_scenario(scenario: str) -> str fails { M6OracleError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError } {
+    scenario_body(scenario)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { M6OracleError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-m6-oracle single|prevote|cluster|errors|multi|flow|transfer|membership|snapshot|read|terms|random")
+        return 2u8
+    }
+    let output = run_scenario(args[0].clone())?
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-m6-oracle: I/O failure")
+            1u8
+        }
+    }
+}

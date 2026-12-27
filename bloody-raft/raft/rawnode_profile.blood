@@ -1,0 +1,26 @@
+namespace raft.rawnode_profile
+
+pub fn main() -> u8 needs { std.sys.Host } fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln("usage: blood-rawnode-profile [ITERATIONS]")
+        return 2u8
+    }
+    let iterations = if args.len() == 1 { std.num.parse_u64(args[0])? } else { 1_000_000 }
+    let acc: u64 = 0
+    let remaining = iterations
+    while remaining > 0 {
+        let raw = raft.RawNode.new(raft.bench_config([1])?)?
+        let _ = raw.campaign()?
+        let _ = raft.stabilize_bench(mut raw)?
+        let chunk = if remaining > 1_000_000 { 1_000_000 } else { remaining }
+        for _ in 0..chunk {
+            let _ = raw.propose(std.bytes.of_str("foo"))?
+            let applied = raft.stabilize_bench(mut raw)?
+            acc = acc.wrapping_add(applied)
+        }
+        remaining -= chunk
+    }
+    let _ = acc.black_box()
+    0u8
+}

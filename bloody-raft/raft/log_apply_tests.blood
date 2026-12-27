@@ -1,0 +1,145 @@
+namespace raft
+
+priv fn new_applying_log(max_size: u64) -> RaftLog<MemoryStorage> fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(test_snapshot(3, 1))?
+    storage.append(test_entries(4, [1]))?
+    let log = RaftLog.new_with_size(move storage, max_size)?
+    log.append(test_entries(4, [1, 1, 1]))?
+    log.stable_to(EntryId { index: 4, term: 1 })
+    assert log.maybe_commit(EntryId { index: 5, term: 1 })?
+    log
+}
+
+test "raft log has and next committed entries match every upstream stable unstable paused and snapshot case" {
+    let ents = test_entries(4, [1, 1, 1])
+    let cases: Vec<(u64, u64, bool, bool, bool, bool, Vec<raft.raftpb.Entry>)> = [
+        (3, 3, true, false, false, true, ents.slice(0, 2)),
+        (3, 4, true, false, false, true, ents.slice(1, 2)),
+        (3, 5, true, false, false, false, []),
+        (4, 4, true, false, false, true, ents.slice(1, 2)),
+        (4, 5, true, false, false, false, []),
+        (5, 5, true, false, false, false, []),
+        (3, 3, false, false, false, true, ents.slice(0, 1)),
+        (3, 4, false, false, false, false, []),
+        (3, 5, false, false, false, false, []),
+        (4, 4, false, false, false, false, []),
+        (4, 5, false, false, false, false, []),
+        (5, 5, false, false, false, false, []),
+        (3, 3, true, true, false, false, []),
+        (3, 3, true, false, true, false, []),
+    ]
+    for case in cases {
+        let log = new_applying_log(std.u64.MAX)?
+        log.applied_to(case.0, 0)?
+        log.accept_applying(case.1, 0, case.2)?
+        log.applying_ents_paused = case.3
+        if case.4 {
+            log.restore(test_snapshot(4, 1))
+        }
+        assert log.has_next_committed_entries(case.2) == case.5
+        assert_test_entries(log.next_committed_entries(case.2)?, case.6)
+    }
+}
+
+test "raft log accept applying matches every upstream size and unstable boundary" {
+    let cases: Vec<(u64, bool, u64, bool)> = [
+        (3, true, 99, true),
+        (3, true, 100, true),
+        (3, true, 101, true),
+        (4, true, 99, true),
+        (4, true, 100, true),
+        (4, true, 101, true),
+        (5, true, 99, false),
+        (5, true, 100, true),
+        (5, true, 101, true),
+        (3, false, 99, true),
+        (3, false, 100, true),
+        (3, false, 101, true),
+        (4, false, 99, false),
+        (4, false, 100, true),
+        (4, false, 101, true),
+        (5, false, 99, false),
+        (5, false, 100, true),
+        (5, false, 101, true),
+    ]
+    for case in cases {
+        let log = new_applying_log(100)?
+        log.applied_to(3, 0)?
+        log.accept_applying(case.0, case.2, case.1)?
+        assert log.applying_ents_paused == case.3
+    }
+}
+
+test "raft log applied to matches every upstream outstanding byte accounting case" {
+    let cases: Vec<(u64, u64, u64, bool)> = [
+        (4, 4, 101, true),
+        (4, 5, 100, true),
+        (4, 6, 99, false),
+        (5, 4, 101, true),
+        (5, 5, 100, true),
+        (5, 6, 99, false),
+        (4, 105, 0, false),
+        (4, 106, 0, false),
+    ]
+    for case in cases {
+        let log = new_applying_log(100)?
+        log.applied_to(3, 0)?
+        log.accept_applying(5, 105, false)?
+        log.applied_to(case.0, case.1)?
+        assert log.applied == case.0
+        assert log.applying == 5
+        assert log.applying_ents_size == case.2
+        assert log.applying_ents_paused == case.3
+    }
+}
+
+test "raft log application rejects invalid indexes and nonpositive remaining size" {
+    let log = new_applying_log(100)?
+    let applied_error: Option<LogError> = try {
+        log.applied_to(6, 0)?
+        .None
+    } catch { error => .Some(error) }
+    assert applied_error == .Some(.AppliedOutOfBounds { index: 6, previous: 3, committed: 5 })
+    let applying_error: Option<LogError> = try {
+        log.accept_applying(6, 0, true)?
+        .None
+    } catch { error => .Some(error) }
+    assert applying_error == .Some(.ApplyingOutOfBounds { index: 6, previous: 3, committed: 5 })
+    log.applying_ents_size = 100
+    let size_error: Option<LogError> = try {
+        log.next_committed_entries(true)?
+        .None
+    } catch { error => .Some(error) }
+    assert size_error == .Some(.ApplyingSizeNotPositive { maximum: 100, current: 100, remaining: 0 })
+}
+
+test "raft log accept unstable hides in-progress entries until new appends arrive" {
+    let log = new_log_with_entries(test_entries(1, [1, 2]))?
+    assert_test_entries(log.next_unstable_entries()?, test_entries(1, [1, 2]))
+    log.accept_unstable()
+    assert_test_entries(log.next_unstable_entries()?, [])
+    assert !log.has_next_unstable_entries()?
+    assert log.has_next_or_in_progress_unstable_entries()
+    log.append(test_entries(3, [3]))?
+    assert_test_entries(log.next_unstable_entries()?, test_entries(3, [3]))
+    assert log.has_next_unstable_entries()?
+}
+
+test "raft log unstable snapshot wrappers distinguish pending and in-progress snapshots" {
+    let log = new_log_with_entries([])?
+    assert log.next_unstable_snapshot() is .None
+    assert !log.has_next_unstable_snapshot()
+    assert !log.has_next_or_in_progress_snapshot()
+    log.restore(test_snapshot(5, 2))
+    assert log.next_unstable_snapshot() == .Some(test_snapshot(5, 2))
+    assert log.has_next_unstable_snapshot()
+    assert log.has_next_or_in_progress_snapshot()
+    assert log.snapshot()? == test_snapshot(5, 2)
+    log.accept_unstable()
+    assert log.next_unstable_snapshot() is .None
+    assert !log.has_next_unstable_snapshot()
+    assert log.has_next_or_in_progress_snapshot()
+    log.stable_snap_to(5)
+    assert !log.has_next_or_in_progress_snapshot()
+}

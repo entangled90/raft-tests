@@ -1,0 +1,166 @@
+namespace raft.trace_oracle
+
+priv fn base_event(name: raft.TraceEventName) -> raft.TracingEvent {
+    raft.TracingEvent {
+        name,
+        node_id: "1",
+        state: raft.TracingState { term: 1, vote: "0", commit: 0 },
+        role: "StateFollower",
+        log_size: 0,
+        conf: [raft.format_conf([]), raft.format_conf([])],
+    }
+}
+
+priv fn name_events() -> Vec<raft.TracingEvent> {
+    let names: Vec<raft.TraceEventName> = [
+        .InitState,
+        .BecomeCandidate,
+        .BecomeFollower,
+        .BecomeLeader,
+        .Commit,
+        .Replicate,
+        .ChangeConf,
+        .ApplyConfChange,
+        .Ready,
+        .SendAppendEntriesRequest,
+        .ReceiveAppendEntriesRequest,
+        .SendAppendEntriesResponse,
+        .ReceiveAppendEntriesResponse,
+        .SendRequestVoteRequest,
+        .ReceiveRequestVoteRequest,
+        .SendRequestVoteResponse,
+        .ReceiveRequestVoteResponse,
+        .SendSnapshot,
+        .ReceiveSnapshot,
+    ]
+    let events: Vec<raft.TracingEvent> = []
+    for name in names {
+        events.push(base_event(name))
+    }
+    events
+}
+
+priv fn core_events() -> Vec<raft.TracingEvent> {
+    let initial = base_event(.InitState)
+    let append = raft.TracingEvent {
+        name: .SendAppendEntriesRequest,
+        node_id: "1",
+        state: raft.TracingState { term: 2, vote: "1", commit: 3 },
+        role: "StateLeader",
+        log_size: 5,
+        conf: [raft.format_conf([1, 2, 3]), raft.format_conf([2, 3])],
+        message: .Some(raft.make_tracing_message(raft.raftpb.Message {
+            message_type: .Some(.MsgApp),
+            term: .Some(2),
+            from_id: .Some(1),
+            to_id: .Some(2),
+            entries: [raft.raftpb.Entry {}, raft.raftpb.Entry {}],
+            log_term: .Some(1),
+            index: .Some(3),
+            commit: .Some(3),
+            vote: .Some(0),
+            reject: .Some(false),
+            reject_hint: .Some(0),
+        })),
+        properties: .Some(raft.TracingProperties { match_index: .Some(3), next_index: .Some(4) }),
+    }
+    let change = raft.TracingEvent {
+        name: .ChangeConf,
+        node_id: "1",
+        state: raft.TracingState { term: 2, vote: "1", commit: 3 },
+        role: "StateLeader",
+        log_size: 5,
+        conf: [raft.format_conf([1, 2, 3]), raft.format_conf([])],
+        properties: .Some(raft.TracingProperties {
+            conf_change: .Some(raft.TracingConfChange {
+                changes: [
+                    raft.SingleConfChange { node_id: "2", action: "AddNewServer" },
+                    raft.SingleConfChange { node_id: "3", action: "AddLearner" },
+                    raft.SingleConfChange { node_id: "4", action: "RemoveServer" },
+                ],
+            }),
+        }),
+    }
+    let applied = raft.TracingEvent {
+        name: .ApplyConfChange,
+        node_id: "2",
+        state: raft.TracingState { term: 2, vote: "0", commit: 4 },
+        role: "StateFollower",
+        log_size: 5,
+        conf: [raft.format_conf([1, 2, 3]), raft.format_conf([])],
+        properties: .Some(raft.TracingProperties {
+            conf_change: .Some(raft.TracingConfChange { new_conf: ["1", "2", "3"] }),
+        }),
+    }
+    let ready = raft.TracingEvent {
+        name: .Ready,
+        node_id: "1",
+        state: raft.TracingState { term: 2, vote: "1", commit: 4 },
+        role: "StateLeader",
+        log_size: 5,
+        conf: [raft.format_conf([1, 2, 3]), raft.format_conf([])],
+        conf_change: .Some(raft.TracingConfChange { new_conf: ["1", "2", "3"] }),
+        properties: .Some(raft.TracingProperties {}),
+    }
+    let snapshot = raft.TracingEvent {
+        name: .ReceiveSnapshot,
+        node_id: "2",
+        state: raft.TracingState { term: 2, vote: "0", commit: 4 },
+        role: "StateFollower",
+        log_size: 7,
+        conf: [raft.format_conf([1, 2, 3]), raft.format_conf([])],
+        message: .Some(raft.make_tracing_message(raft.raftpb.Message {
+            message_type: .Some(.MsgSnap),
+            term: .Some(2),
+            from_id: .Some(1),
+            to_id: .Some(2),
+            entries: [raft.raftpb.Entry {}, raft.raftpb.Entry {}],
+            log_term: .Some(9),
+            index: .Some(9),
+            commit: .Some(0),
+            vote: .Some(0),
+            reject: .Some(false),
+            reject_hint: .Some(0),
+            snapshot: .Some(raft.raftpb.Snapshot {
+                metadata: .Some(raft.raftpb.SnapshotMetadata { index: .Some(7) }),
+            }),
+        })),
+    }
+    [initial, append, change, applied, ready, snapshot]
+}
+
+priv fn encoded_scenario(name: str) -> str needs { raft.TraceLogger } fails { raft.TraceError } {
+    let events = if name == "names" { name_events() } else { core_events() }
+    raft.trace_events_ndjson(events)?
+}
+
+priv fn run() -> u8 needs { std.sys.Host, raft.TraceLogger } {
+    let args = std.os.args()
+    if args.len() != 1 || (args[0] != "names" && args[0] != "core") {
+        std.sys.Stdio.eprintln("usage: blood-trace-oracle names|core")
+        return 2u8
+    }
+    let output = try {
+        encoded_scenario(args[0])?
+    } catch {
+        raft.TraceError.InvalidConf { .. } => {
+            std.sys.Stdio.eprintln("blood-trace-oracle: trace encoding failed")
+            return 1u8
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-trace-oracle: I/O failure")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { raft.TraceLogger.NDJSON } {
+        run()
+    }
+}

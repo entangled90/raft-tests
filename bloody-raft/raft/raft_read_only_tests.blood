@@ -1,0 +1,205 @@
+namespace raft
+
+priv fn read_only_option_cases(lease: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    if lease {
+        first.read_only.option = .ReadOnlyLeaseBased
+        second.read_only.option = .ReadOnlyLeaseBased
+        third.read_only.option = .ReadOnlyLeaseBased
+        first.check_quorum = true
+        second.check_quorum = true
+        third.check_quorum = true
+    }
+    let network = network_new([.Node(first), .Node(second), .Node(third)], false)?
+    let timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 2, timeout + 1)?
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    let ids: Vec<u64> = [1, 2, 3, 1, 2, 3]
+    for case_index in 0..ids.len() {
+        for _ in 0..10 {
+            network_send_one(mut network, raft.raftpb.Message {
+                from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+                entries: [raft.raftpb.Entry {}],
+            })?
+        }
+        let id = ids[case_index]
+        let context = std.bytes.of_str("ctx${case_index + 1}")
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(id), to_id: .Some(id), message_type: .Some(.MsgReadIndex),
+            entries: [raft.raftpb.Entry { data: .Some(context.clone()) }],
+        })?
+        let node = network_take(mut network, id)?
+        assert !node.read_states.is_empty()
+        let read_state = node.read_states[0]
+        assert read_state.index == (case_index + 1) * 10 + 1
+        assert read_state.request_ctx == context
+        node.read_states = []
+        network_put(mut network, id, move node)
+    }
+}
+
+test "M6 core read only option safe" {
+    read_only_option_cases(false)?
+}
+
+test "M6 core read only option lease" {
+    read_only_option_cases(true)?
+}
+
+test "M6 core read only with learner" {
+    let first = network_raft(1, learner_conf_state())?
+    let second = network_raft(2, learner_conf_state())?
+    let network = network_new([.Node(first), .Node(second)], false)?
+    let timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 2, timeout + 1)?
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    let ids: Vec<u64> = [1, 2, 1, 2]
+    for case_index in 0..ids.len() {
+        for _ in 0..10 {
+            network_send_one(mut network, raft.raftpb.Message {
+                from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+                entries: [raft.raftpb.Entry {}],
+            })?
+            let node = network_take(mut network, 1)?
+            let _ = next_test_entries(mut node)?
+            network_put(mut network, 1, move node)
+        }
+        let id = ids[case_index]
+        let context = std.bytes.of_str("ctx${case_index + 1}")
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(id), to_id: .Some(id), message_type: .Some(.MsgReadIndex),
+            entries: [raft.raftpb.Entry { data: .Some(context.clone()) }],
+        })?
+        let node = network_take(mut network, id)?
+        assert !node.read_states.is_empty()
+        let read_state = node.read_states[0]
+        assert read_state.index == (case_index + 1) * 10 + 1
+        assert read_state.request_ctx == context
+        node.read_states = []
+        network_put(mut network, id, move node)
+    }
+}
+
+@derive(Copy)
+priv struct NewLeaderNodeConfig {
+    id: u64
+    committed: u64
+    applied: u64
+    compact_index: u64
+}
+
+test "M6 core read only for new leader waits for current term commit" {
+    let configs: Vec<NewLeaderNodeConfig> = [
+        NewLeaderNodeConfig { id: 1, committed: 1, applied: 1, compact_index: 0 },
+        NewLeaderNodeConfig { id: 2, committed: 2, applied: 2, compact_index: 2 },
+        NewLeaderNodeConfig { id: 3, committed: 2, applied: 2, compact_index: 2 },
+    ]
+    let peers: Vec<NetworkPeer> = []
+    for case in configs {
+        let storage = storage_with_peers([1, 2, 3])?
+        storage.append(test_entries(1, [1, 1]))?
+        storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(case.committed) }))
+        if case.compact_index != 0 {
+            storage.compact(case.compact_index)?
+        }
+        let config = test_config(case.id, storage)
+        config.applied = case.applied
+        let node = Raft.new(config)?
+        peers.push(.Node(node))
+    }
+    let network = network_new(peers, false)?
+    network_ignore(mut network, .MsgApp)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    let context = std.bytes.of_str("ctx")
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(context.clone()) }],
+    })?
+    assert network_node(network, 1)?.read_states.is_empty()
+    network_recover(mut network)
+    let heartbeat_timeout = network_node(network, 1)?.heartbeat_timeout
+    network_tick_node(mut network, 1, heartbeat_timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {}],
+    })?
+    let leader = network_node(network, 1)?
+    assert leader.raft_log.committed == 4
+    assert leader.raft_log.term(leader.raft_log.committed)? == leader.term
+    assert leader.read_states.len() == 1
+    assert leader.read_states[0].index == 4
+    assert leader.read_states[0].request_ctx == context
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(context.clone()) }],
+    })?
+    let leader = network_node(network, 1)?
+    assert leader.read_states.len() == 2
+    assert leader.read_states[1].index == 4
+    assert leader.read_states[1].request_ctx == context
+}
+
+test "M6 core duplicate read only requests preserve linearizable indexes" {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let network = network_new([.Node(first), .Node(second), .Node(third)], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    let read_a = raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("A")) }],
+    }
+    let minimum_a = network_node(network, 1)?.raft_log.committed
+    network.deferred.push(read_a.clone())
+    network.hook = .DelayHeartbeatResponses
+    network_send_one(mut network, read_a)?
+    network.hook = .NoHook
+    let node = network_take(mut network, 1)?
+    let _ = node.tick()?
+    advance_test_messages(mut node)?
+    let messages = std.mem.take(mut node.msgs)
+    network_put(mut network, 1, move node)
+    network_send(mut network, messages)?
+    network_isolate(mut network, 1)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("someOp")) }],
+    })?
+    let read_b = raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("B")) }],
+    }
+    let minimum_b = network_node(network, 2)?.raft_log.committed
+    network_send_one(mut network, read_b)?
+    network_recover(mut network)
+    let delayed = network_take_deferred(mut network)
+    network_send(mut network, delayed)?
+    for id in ids_by_size(3) {
+        let node = network_node(network, id)?
+        for read_state in node.read_states {
+            if read_state.request_ctx == std.bytes.of_str("A") {
+                assert read_state.index >= minimum_a
+            } else if read_state.request_ctx == std.bytes.of_str("B") {
+                assert read_state.index >= minimum_b
+            }
+        }
+    }
+}

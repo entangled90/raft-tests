@@ -1,0 +1,39 @@
+namespace raft.quorum_oracle
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-quorum-oracle FIXTURE")
+        return 2u8
+    }
+    let text = try {
+        std.sys.Fs.read_text(args[0].clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-quorum-oracle: I/O failure")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-quorum-oracle: fixture is not UTF-8")
+            return 1u8
+        }
+    }
+    let output = try {
+        raft.quorum_fixture.run_fixture(text)?
+    } catch {
+        error => {
+            let message = std.text.show(error)
+            std.sys.Stdio.eprintln("blood-quorum-oracle: $message")
+            return 1u8
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-quorum-oracle: I/O failure")
+            1u8
+        }
+    }
+}

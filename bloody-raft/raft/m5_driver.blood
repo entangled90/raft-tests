@@ -1,0 +1,136 @@
+namespace raft.m5_driver
+
+@derive(Copy, Eq)
+pub enum Directive {
+    Simple
+    EnterJoint { auto_leave: bool }
+    LeaveJoint
+    Unknown
+}
+
+pub fn parse_directive(text: str) -> Directive fails { raft.quorum_fixture.FixtureError } {
+    let parts = text.split(" ")
+    if parts.len() == 0 || parts[0].len() == 0 {
+        fail .MissingDirective
+    }
+    let command = parts[0].clone()
+    if command == "simple" {
+        if parts.len() != 1 {
+            fail .UnknownArgument
+        }
+        return .Simple
+    }
+    if command == "leave-joint" {
+        if parts.len() != 1 {
+            fail .UnknownArgument
+        }
+        return .LeaveJoint
+    }
+    if command != "enter-joint" {
+        return .Unknown
+    }
+    let prefix = "autoleave="
+    let auto_leave: Option<bool> = .None
+    for i in 1..parts.len() {
+        let arg = parts[i].clone()
+        if arg.len() == 0 {
+            fail .MalformedArgument
+        }
+        if !arg.starts_with(prefix) {
+            fail .UnknownArgument
+        }
+        if auto_leave.is_some() {
+            fail .MalformedArgument
+        }
+        let value = arg[prefix.len()..].clone()
+        let parsed = if value == "true" {
+            true
+        } else if value == "false" {
+            false
+        } else {
+            fail .MalformedArgument
+        }
+        auto_leave = .Some(parsed)
+    }
+    .EnterJoint { auto_leave: auto_leave ?? false }
+}
+
+pub fn make_changer(last_index: u64) -> raft.confchange.Changer {
+    raft.confchange.Changer { tracker: raft.tracker.make_progress_tracker(10, 0), last_index }
+}
+
+priv fn tracker_output(changer: raft.confchange.Changer) -> str fails { raft.tracker.TrackerError } {
+    let config = raft.tracker.config_string(changer.tracker.config)
+    let progress = raft.tracker.progress_map_string(changer.tracker.progress)?
+    "$config\n$progress"
+}
+
+pub fn apply_operation(mut changer: raft.confchange.Changer, command: Directive, changes: Vec<raft.raftpb.ConfChangeSingle>) -> (bool, str) {
+    let outcome: (bool, str) = try {
+        let (config, progress) = match command {
+            .Simple => changer.simple(changes)?,
+            .EnterJoint { auto_leave } => changer.enter_joint(auto_leave, changes)?,
+            .LeaveJoint => changer.leave_joint()?,
+            .Unknown => return (false, "unknown command"),
+        }
+        changer.commit(move config, move progress)
+        (true, "")
+    } catch {
+        failure => (false, std.text.show(failure))
+    }
+    outcome
+}
+
+pub fn execute_command(mut changer: raft.confchange.Changer, directive: str, input: Vec<str>) -> (str, str) fails { raft.quorum_fixture.FixtureError, raft.raftpb.ConfChangeError, raft.tracker.TrackerError } {
+    let input_text = std.text.join(input, " ")
+    let changes = raft.raftpb.conf_changes_from_string(input_text)?
+    let command = parse_directive(directive)?
+    if command is .Unknown {
+        changer.last_index += 1
+        return ("unknown command", "unknown command\n")
+    }
+    if command is .LeaveJoint && changes.len() > 0 {
+        changer.last_index += 1
+        return ("this command takes no input", "this command takes no input\n")
+    }
+    let outcome = apply_operation(mut changer, command, changes)
+    changer.last_index += 1
+    if outcome.0 {
+        ("", tracker_output(changer)?)
+    } else {
+        (outcome.1, "${outcome.1}\n")
+    }
+}
+
+pub fn random_conf_state(mut random: u64) -> raft.raftpb.ConfState {
+    let voter_count = 1 + raft.deterministic.next(mut random) % 5
+    let learner_count = raft.deterministic.next(mut random) % 5
+    let removed_count = raft.deterministic.next(mut random) % 3
+    let ids = raft.deterministic.permutation(mut random, 2 * (voter_count + learner_count + removed_count), 1)
+    let state = raft.raftpb.ConfState {}
+    for i in 0..voter_count {
+        state.voters.push(ids[i])
+    }
+    for i in 0..learner_count {
+        state.learners.push(ids[voter_count + i])
+    }
+    let removed: Vec<u64> = []
+    for i in 0..removed_count {
+        removed.push(ids[voter_count + learner_count + i])
+    }
+    let retained = raft.deterministic.next(mut random) % (voter_count + 1)
+    for i in 0..retained {
+        state.voters_outgoing.push(state.voters[i])
+    }
+    for id in removed {
+        state.voters_outgoing.push(id)
+    }
+    if removed_count > 0 {
+        let next_count = raft.deterministic.next(mut random) % (removed_count + 1)
+        for i in 0..next_count {
+            state.learners_next.push(removed[i])
+        }
+    }
+    state.auto_leave = .Some(state.voters_outgoing.len() > 0 && raft.deterministic.next(mut random) % 2 == 1)
+    state
+}

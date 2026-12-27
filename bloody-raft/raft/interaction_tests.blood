@@ -1,0 +1,186 @@
+namespace raft.interaction
+
+priv fn check_fixture(path: str, expected_cases: u64) needs { std.sys.Host } fails { raft.test_paths.PathError, std.sys.IoError, std.Malformed, InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let summary = replay_fixture(path)?
+    assert summary.cases == expected_cases
+    assert summary.commands == expected_cases
+}
+
+test "unchanged upstream campaign interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/campaign.txt", 4)?
+    }
+}
+
+test "unchanged upstream async storage writes interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/async_storage_writes.txt", 44)?
+    }
+}
+
+test "unchanged upstream async storage writes append ABA race interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/async_storage_writes_append_aba_race.txt", 47)?
+    }
+}
+
+test "unchanged upstream campaign learner must vote interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/campaign_learner_must_vote.txt", 12)?
+    }
+}
+
+test "unchanged upstream check quorum interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/checkquorum.txt", 15)?
+    }
+}
+
+test "unchanged upstream confchange disable validation interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_disable_validation.txt", 9)?
+    }
+}
+
+test "unchanged upstream confchange v1 add single interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v1_add_single.txt", 6)?
+    }
+}
+
+test "unchanged upstream confchange v1 remove leader interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v1_remove_leader.txt", 21)?
+    }
+}
+
+test "unchanged upstream confchange v1 remove leader stepdown interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v1_remove_leader_stepdown.txt", 19)?
+    }
+}
+
+test "unchanged upstream confchange v2 add double auto interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_add_double_auto.txt", 19)?
+    }
+}
+
+test "unchanged upstream confchange v2 add double implicit interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_add_double_implicit.txt", 6)?
+    }
+}
+
+test "unchanged upstream confchange v2 add single auto interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_add_single_auto.txt", 6)?
+    }
+}
+
+test "unchanged upstream confchange v2 add single explicit interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_add_single_explicit.txt", 11)?
+    }
+}
+
+test "unchanged upstream confchange v2 replace leader interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_replace_leader.txt", 17)?
+    }
+}
+
+test "unchanged upstream confchange v2 replace leader stepdown interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/confchange_v2_replace_leader_stepdown.txt", 17)?
+    }
+}
+
+test "unchanged upstream forget leader interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/forget_leader.txt", 29)?
+    }
+}
+
+test "unchanged upstream forget leader prevote checkquorum interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/forget_leader_prevote_checkquorum.txt", 29)?
+    }
+}
+
+test "unchanged upstream forget leader read only lease based interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/forget_leader_read_only_lease_based.txt", 7)?
+    }
+}
+
+test "unchanged upstream heartbeat response recovers from probing interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/heartbeat_resp_recovers_from_probing.txt", 11)?
+    }
+}
+
+test "unchanged upstream lagging commit interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/lagging_commit.txt", 17)?
+    }
+}
+
+test "unchanged upstream prevote interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/prevote.txt", 16)?
+    }
+}
+
+test "unchanged upstream prevote checkquorum interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/prevote_checkquorum.txt", 18)?
+    }
+}
+
+test "unchanged upstream probe and replicate interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/probe_and_replicate.txt", 74)?
+    }
+}
+
+test "unchanged upstream replicate pause interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/replicate_pause.txt", 32)?
+    }
+}
+
+test "unchanged upstream single node interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/single_node.txt", 4)?
+    }
+}
+
+test "unchanged upstream slow follower after compaction interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/slow_follower_after_compaction.txt", 25)?
+    }
+}
+
+test "unchanged upstream snapshot succeed via app resp interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/snapshot_succeed_via_app_resp.txt", 18)?
+    }
+}
+
+test "unchanged upstream snapshot succeed via app resp behind interaction fixture replays canonical behavior" {
+    provide { std.sys.Host } {
+        check_fixture("reference/etcd-raft/testdata/snapshot_succeed_via_app_resp_behind.txt", 25)?
+    }
+}
+
+test "interaction fixture parser preserves commands inputs and expected lines" {
+    let cases = parse_fixture("# comment\npropose-conf-change 1 v1=true\n----\nok\n\nraft-state\n----\n1: StateFollower (Voter) Term:0 Lead:0\n")?
+    assert cases.len() == 2
+    assert cases[0].directive == "propose-conf-change 1 v1=true"
+    assert cases[0].line == 2
+    assert cases[0].expected == ["ok"]
+    assert cases[1].directive == "raft-state"
+    assert canonical_expected(["  INFO 1 became follower", "  Ready MustSync=false:", "  DEBUG details"]) == "  Ready MustSync=false:"
+    assert canonical_expected(["INFO only"]) == "ok"
+}

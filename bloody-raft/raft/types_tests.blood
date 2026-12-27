@@ -1,0 +1,171 @@
+namespace raft
+
+test "entry id equality and protobuf defaults match upstream" {
+    assert EntryId { term: 5, index: 10 } == EntryId { term: 5, index: 10 }
+    assert EntryId { term: 4, index: 10 } != EntryId { term: 5, index: 10 }
+    assert EntryId { term: 5, index: 9 } != EntryId { term: 5, index: 10 }
+    assert pb_entry_id(raft.raftpb.Entry {}) == EntryId {}
+    assert pb_entry_id(raft.raftpb.Entry {
+        term: .Some(1),
+        index: .Some(2),
+        data: .Some([1, 2, 3]),
+    }) == EntryId { term: 1, index: 2 }
+    assert pb_entry_id(raft.raftpb.Entry { term: .Some(10), index: .Some(123) }) == EntryId {
+        term: 10,
+        index: 123,
+    }
+}
+
+test "log slice matches every upstream validity and last id case" {
+    let cases: Vec<(LogSlice, bool, EntryId)> = [
+        (LogSlice {}, true, test_id(0, 0)),
+        (LogSlice { prev: test_id(123, 10) }, false, EntryId {}),
+        (LogSlice { term: 9, prev: test_id(123, 10) }, false, EntryId {}),
+        (LogSlice { term: 10, prev: test_id(123, 10) }, true, test_id(123, 10)),
+        (LogSlice { term: 11, prev: test_id(123, 10) }, true, test_id(123, 10)),
+        (LogSlice { entries: [test_entry(1, 1)] }, false, EntryId {}),
+        (LogSlice { term: 1, entries: [test_entry(1, 1)] }, true, test_id(1, 1)),
+        (LogSlice { term: 2, entries: [test_entry(1, 1)] }, true, test_id(1, 1)),
+        (LogSlice {
+            term: 2,
+            entries: [test_entry(2, 1), test_entry(3, 1), test_entry(4, 2)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 1,
+            prev: test_id(1, 1),
+            entries: [test_entry(2, 1), test_entry(3, 1), test_entry(4, 2)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 2,
+            prev: test_id(1, 1),
+            entries: [test_entry(2, 1), test_entry(3, 1), test_entry(4, 2)],
+        }, true, test_id(4, 2)),
+        (LogSlice {
+            term: 10,
+            prev: test_id(123, 5),
+            entries: [test_entry(111, 5)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(123, 5),
+            entries: [test_entry(124, 4)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(123, 5),
+            entries: [test_entry(234, 6)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(123, 5),
+            entries: [test_entry(124, 6)],
+        }, true, test_id(124, 6)),
+        (LogSlice {
+            term: 10,
+            prev: test_id(12, 2),
+            entries: [test_entry(13, 2), test_entry(12, 2)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(12, 2),
+            entries: [test_entry(13, 2), test_entry(15, 2)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(12, 2),
+            entries: [test_entry(13, 2), test_entry(14, 1)],
+        }, false, EntryId {}),
+        (LogSlice {
+            term: 10,
+            prev: test_id(12, 2),
+            entries: [test_entry(13, 2), test_entry(14, 3)],
+        }, true, test_id(14, 3)),
+    ]
+
+    for case in cases {
+        let valid = try {
+            log_slice_valid(case.0.clone())?
+            true
+        } catch {
+            LogSliceError.NotConsistent { .. } | LogSliceError.NewerTerm { .. } => false
+        }
+        assert valid == case.1
+        if valid {
+            let last = log_slice_last_entry_id(case.0.clone())
+            assert last == case.2
+            assert log_slice_last_index(case.0) == last.index
+        }
+    }
+}
+
+test "log slice index arithmetic wraps like Go uint64" {
+    let empty = LogSlice { prev: test_id(18446744073709551615u64, 4) }
+    assert log_slice_last_index(empty) == 18446744073709551615u64
+
+    let wrapped = LogSlice {
+        term: 8,
+        prev: test_id(18446744073709551614u64, 4),
+        entries: [
+            test_entry(18446744073709551615u64, 5),
+            test_entry(0, 6),
+        ],
+    }
+    log_slice_valid(wrapped)?
+    assert log_slice_last_entry_id(wrapped) == test_id(0, 6)
+    assert log_slice_last_index(wrapped) == 0
+}
+
+test "log slice validation errors match upstream formatting" {
+    let inconsistent = LogSlice {
+        term: 10,
+        prev: test_id(12, 2),
+        entries: [test_entry(13, 2), test_entry(15, 2)],
+    }
+    assert log_slice_error(inconsistent) == "leader term 10: entries {term:2 index:13} and {term:2 index:15} not consistent"
+
+    let newer = LogSlice { term: 10, prev: test_id(123, 11) }
+    assert log_slice_error(newer) == "leader term 10: entry {term:11 index:123} has a newer term"
+}
+
+test "hard state and snapshot emptiness use scalar zero values" {
+    assert is_empty_hard_state(.None)
+    assert is_empty_hard_state(.Some(raft.raftpb.HardState {}))
+    assert is_empty_hard_state(.Some(raft.raftpb.HardState {
+        term: .Some(0),
+        vote: .Some(0),
+        commit: .Some(0),
+    }))
+    assert !is_empty_hard_state(.Some(raft.raftpb.HardState { term: .Some(1) }))
+    assert !is_empty_hard_state(.Some(raft.raftpb.HardState { vote: .Some(1) }))
+    assert !is_empty_hard_state(.Some(raft.raftpb.HardState { commit: .Some(1) }))
+
+    assert is_empty_snap(.None)
+    assert is_empty_snap(.Some(raft.raftpb.Snapshot {}))
+    assert is_empty_snap(.Some(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {}),
+    }))
+    assert is_empty_snap(.Some(raft.raftpb.Snapshot {
+        data: .Some([1]),
+        metadata: .Some(raft.raftpb.SnapshotMetadata { index: .Some(0) }),
+    }))
+    assert !is_empty_snap(.Some(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata { index: .Some(1) }),
+    }))
+}
+
+priv fn test_id(index: u64, term: u64) -> EntryId {
+    EntryId { term: term, index: index }
+}
+
+priv fn test_entry(index: u64, term: u64) -> raft.raftpb.Entry {
+    raft.raftpb.Entry { term: .Some(term), index: .Some(index) }
+}
+
+priv fn log_slice_error(slice: LogSlice) -> str {
+    try {
+        log_slice_valid(slice)?
+        ""
+    } catch {
+        error => std.text.show(error)
+    }
+}

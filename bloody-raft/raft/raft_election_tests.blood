@@ -1,0 +1,145 @@
+namespace raft
+
+priv fn election_cases(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let candidate_state = if pre_vote { StateType.StatePreCandidate } else { StateType.StateCandidate }
+    let candidate_term: u64 = if pre_vote { 0 } else { 1 }
+    let cases: Vec<(TestNetwork, StateType, u64)> = []
+    cases.push((network_new([.New, .New, .New], pre_vote)?, .StateLeader, 1))
+    cases.push((network_new([.New, .New, .Discard], pre_vote)?, .StateLeader, 1))
+    cases.push((network_new([.New, .Discard, .Discard], pre_vote)?, candidate_state, candidate_term))
+    cases.push((network_new([.New, .Discard, .Discard, .New], pre_vote)?, candidate_state, candidate_term))
+    cases.push((network_new([.New, .Discard, .Discard, .New, .New], pre_vote)?, .StateLeader, 1))
+    let peers: Vec<NetworkPeer> = [
+        .New,
+        network_ents(pre_vote, [1])?,
+        network_ents(pre_vote, [1])?,
+        network_ents(pre_vote, [1, 1])?,
+        .New,
+    ]
+    cases.push((network_new(peers, pre_vote)?, .StateFollower, 1))
+    for case in cases {
+        let network = case.0.clone()
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+        })?
+        let node = network_node(network, 1)?
+        assert node.state == case.1
+        assert node.term == case.2
+    }
+}
+
+test "M6 core leader election" {
+    election_cases(false)?
+}
+
+test "M6 core leader election pre-vote" {
+    election_cases(true)?
+}
+
+priv fn election_cycle(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let network = network_new([.New, .New, .New], pre_vote)?
+    for campaigner in 1..4 {
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(campaigner), to_id: .Some(campaigner), message_type: .Some(.MsgHup),
+        })?
+        for id in ids_by_size(3) {
+            let node = network_node(network, id)?
+            if id == campaigner {
+                assert node.state is .StateLeader
+            } else {
+                assert node.state is .StateFollower
+            }
+        }
+    }
+}
+
+test "M6 core leader cycle" {
+    election_cycle(false)?
+}
+
+test "M6 core leader cycle pre-vote" {
+    election_cycle(true)?
+}
+
+priv fn election_overwrite_newer_logs(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let peers: Vec<NetworkPeer> = [
+        network_ents(pre_vote, [1])?,
+        network_ents(pre_vote, [1])?,
+        network_ents(pre_vote, [2])?,
+        network_voted(pre_vote, 3, 2)?,
+        network_voted(pre_vote, 3, 2)?,
+    ]
+    let network = network_new(peers, pre_vote)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    let first = network_node(network, 1)?
+    assert first.state is .StateFollower
+    assert first.term == 2
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    let leader = network_node(network, 1)?
+    assert leader.state is .StateLeader
+    assert leader.term == 3
+    for id in ids_by_size(5) {
+        let node = network_node(network, id)?
+        let entries = node.raft_log.all_entries()?
+        assert entries.len() == 2
+        assert (entries[0].term ?? 0) == 1
+        assert (entries[1].term ?? 0) == 3
+    }
+}
+
+test "M6 core leader election overwrites newer logs" {
+    election_overwrite_newer_logs(false)?
+}
+
+test "M6 core leader election overwrites newer logs pre-vote" {
+    election_overwrite_newer_logs(true)?
+}
+
+priv fn election_vote_from_any_state(message_type: raft.raftpb.MessageType) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    for state in [StateType.StateFollower, StateType.StatePreCandidate, StateType.StateCandidate, StateType.StateLeader] {
+        let node = new_test_raft(1, [1, 2, 3])?
+        node.term = 1
+        match state {
+            .StateFollower => node.become_follower(node.term, 3)?
+            .StatePreCandidate => node.become_pre_candidate()?
+            .StateCandidate => node.become_candidate()?
+            .StateLeader => {
+                node.become_candidate()?
+                node.become_leader()?
+            }
+            .Unknown { .. } => fail RaftError.Message { message: "unexpected state" }
+        }
+        let original_term = node.term
+        let new_term = original_term + 1
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(message_type),
+            term: .Some(new_term), log_term: .Some(new_term), index: .Some(42),
+        }))?
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        let expected_type = if message_type is .MsgVote { raft.raftpb.MessageType.MsgVoteResp } else { raft.raftpb.MessageType.MsgPreVoteResp }
+        assert messages[0].message_type == .Some(expected_type)
+        assert !(messages[0].reject ?? false)
+        if message_type is .MsgVote {
+            assert node.state is .StateFollower
+            assert node.term == new_term
+            assert node.vote == 2
+        } else {
+            assert node.state == state
+            assert node.term == original_term
+            assert node.vote == NONE || node.vote == 1
+        }
+    }
+}
+
+test "M6 core vote from any state" {
+    election_vote_from_any_state(.MsgVote)?
+}
+
+test "M6 core pre-vote from any state" {
+    election_vote_from_any_state(.MsgPreVote)?
+}

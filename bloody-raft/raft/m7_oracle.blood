@@ -1,0 +1,217 @@
+namespace raft.m7_oracle
+
+priv fn config_with_peers(move peers: Vec<u64>) -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers, auto_leave: .Some(false) }),
+        }),
+    })?
+    raft.Config {
+        id: 1,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+}
+
+priv fn config() -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    config_with_peers([1])?
+}
+
+priv fn ready_line(label: str, ready: raft.Ready) -> str {
+    let canonical = raft.ready_canonical(ready)
+    "ready label=$label $canonical\n"
+}
+
+priv fn sync_start_scenario() -> str fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m7-v1\nscenario=sync-start\nseed=5489\n"
+    let tick_node = raft.RawNode.new(config()?)?
+    tick_node.tick_quiesced()
+    let _ = tick_node.tick()?
+    out.push("tick election-elapsed=${tick_node.raft.election_elapsed}\n")
+
+    let raw = raft.RawNode.new(config()?)?
+    out.push("initial has-ready=${raw.has_ready()?}\n")
+    let initial = raw.ready_without_accept()?
+    out.push(ready_line("initial", initial))
+    let sync = raft.must_sync(
+        .Some(raft.raftpb.HardState { term: .Some(1) }),
+        .Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(1) }),
+        0,
+    )
+    out.push("must-sync commit-only=$sync\n")
+
+    let _ = raw.campaign()?
+    let ready = raw.ready()?
+    out.push(ready_line("campaign", ready))
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+
+    let _ = raw.propose(std.bytes.of_str("foo"))?
+    let ready = raw.ready()?
+    out.push(ready_line("propose", ready))
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+
+    let ready = raw.ready()?
+    out.push(ready_line("commit", ready))
+    raw.advance(ready)?
+    out.push("final has-ready=${raw.has_ready()?}\n")
+    let status = raw.status()
+    let basic = raw.basic_status()
+    out.push("status id=${status.basic.id} lead=${status.basic.soft_state.lead} state=${raft.state_type_number(status.basic.soft_state.raft_state)} progress=${status.progress.len()} applied=${basic.applied}\n")
+
+    let step_error = try {
+        let _ = raw.step(raft.raftpb.Message { message_type: .Some(.MsgHup) })?
+        ""
+    } catch {
+        raft.RawNodeError.StepLocalMessage => "raft: cannot step raft local message"
+        failure => fail failure
+    }
+    out.push("step-error=$step_error\n")
+    out
+}
+
+priv fn persist_and_advance(mut raw: raft.RawNode<raft.MemoryStorage>, ready: raft.Ready) -> () fails { raft.RawNodeError, raft.LogError } {
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+}
+
+priv fn campaign_leader(mut raw: raft.RawNode<raft.MemoryStorage>) -> () fails { raft.RawNodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError } {
+    let _ = raw.campaign()?
+    let attempts: u64 = 0
+    while attempts < 16 {
+        let ready = raw.ready()?
+        let leader = if ready.soft_state is .Some(state) { state.lead == raw.raft.id } else { false }
+        persist_and_advance(mut raw, ready)?
+        if leader {
+            return
+        }
+        attempts += 1
+    }
+    fail raft.RaftError.Message { message: "RawNode did not become leader" }
+}
+
+priv fn sync_api_scenario() -> str fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m7-v1\nscenario=sync-api\nseed=5489\n"
+    let raw = raft.RawNode.new(config()?)?
+    campaign_leader(mut raw)?
+    let change = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }
+    let _ = raw.propose_conf_change(.Some(.V1(change.clone())))?
+    let applied = false
+    let attempts: u64 = 0
+    while !applied && attempts < 16 {
+        let ready = raw.ready()?
+        raw.raft.raft_log.storage.append(ready.entries)?
+        for entry in ready.committed_entries {
+            if (entry.entry_type ?? .EntryNormal) is .EntryConfChange {
+                let state = raw.apply_conf_change(.V1(change.clone()))?
+                out.push("conf-change voters=${state.voters.len()} learners=${state.learners.len()}\n")
+                applied = true
+            }
+        }
+        raw.advance(ready)?
+        attempts += 1
+    }
+    assert applied
+
+    let read_outcome = raw.read_index(std.bytes.of_str("read"))
+    out.push("read-index outcome=${read_outcome.is_some()}\n")
+    let ready = raw.ready()?
+    out.push("read-index ready-states=${ready.read_states.len()}\n")
+    persist_and_advance(mut raw, ready)?
+
+    let reporting = raft.RawNode.new(config_with_peers([1, 2, 3])?)?
+    reporting.raft.become_candidate()?
+    reporting.raft.become_leader()?
+    reporting.raft.msgs = []
+    reporting.raft.msgs_after_append = []
+    out.push("transfer outcome=${reporting.transfer_leader(2).is_some()} transferee=${reporting.raft.lead_transferee}\n")
+    if reporting.raft.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        reporting.raft.trk.progress.insert(2, progress)
+    }
+    out.push("unreachable outcome=${reporting.report_unreachable(2).is_some()}\n")
+    if reporting.raft.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_snapshot(4)
+        reporting.raft.trk.progress.insert(2, progress)
+    }
+    out.push("snapshot outcome=${reporting.report_snapshot(2, .SnapshotFailure).is_some()}\n")
+    let visited = ""
+    reporting.with_progress(|id: u64, progress_type: raft.ProgressType, progress: view raft.tracker.Progress| -> () {
+        let kind = if progress_type is .ProgressTypeLearner { "learner" } else { "peer" }
+        visited.push("$id:$kind:${progress.r#match},")
+    })
+    out.push("progress=$visited\n")
+    let term = reporting.raft.term
+    reporting.raft.become_follower(term, 2)?
+    let _ = reporting.forget_leader()?
+    out.push("forget-leader lead=${reporting.raft.lead}\n")
+    out
+}
+
+priv fn async_storage_scenario() -> str fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-m7-v1\nscenario=async-storage\nseed=5489\n"
+    let config = config()?
+    config.async_storage_writes = true
+    let raw = raft.RawNode.new(config)?
+    let _ = raw.campaign()?
+
+    let ready = raw.ready()?
+    out.push(ready_line("vote", ready))
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    let responses = ready.messages[0].responses.clone()
+    for response in move responses {
+        let _ = raw.step(response)?
+    }
+
+    let ready = raw.ready()?
+    out.push(ready_line("append", ready))
+    raw.raft.raft_log.storage.append(ready.entries)?
+    let append_response = ready.messages[0].responses[0].clone()
+    let stable_response = ready.messages[0].responses[1].clone()
+    let _ = raw.step(append_response)?
+    let gated = raw.ready_without_accept()?
+    out.push(ready_line("gated", gated))
+    let _ = raw.step(stable_response)?
+
+    let ready = raw.ready()?
+    out.push(ready_line("commit", ready))
+    raw.raft.raft_log.storage.append(ready.messages[0].entries)?
+    raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    let apply_response = ready.messages[1].responses[0].clone()
+    let _ = raw.step(apply_response)?
+    out.push("final has-ready=${raw.has_ready()?} applied=${raw.basic_status().applied}\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { M7DifferentialError, raft.test_paths.PathError, std.sys.IoError, std.Malformed, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let args = std.os.args()
+    let output = if args.len() == 2 && args[0] == "differential" {
+        let text = raft.test_paths.read_repository_text(args[1])?
+        differential_scenario(text)?
+    } else if args.len() == 1 && args[0] == "sync-start" {
+        sync_start_scenario()?
+    } else if args.len() == 1 && args[0] == "sync-api" {
+        sync_api_scenario()?
+    } else if args.len() == 1 && args[0] == "async-storage" {
+        async_storage_scenario()?
+    } else {
+        std.sys.Stdio.eprintln("usage: blood-m7-oracle sync-start|sync-api|async-storage|differential SCENARIO")
+        return 2u8
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-m7-oracle: I/O failure")
+            1u8
+        }
+    }
+}

@@ -1,0 +1,24 @@
+namespace raft.deterministic
+
+pub fn next(mut state: u64) -> u64 {
+    state = state.wrapping_add(11400714819323198485)
+    let z = state
+    let z = (z ^ (z >> 30)).wrapping_mul(13787848793156543127)
+    let z = (z ^ (z >> 27)).wrapping_mul(10949769294214867729)
+    z ^ (z >> 31)
+}
+
+pub fn permutation(mut state: u64, n: u64, first: u64) -> Vec<u64> {
+    let values: Vec<u64> = []
+    for i in 0..n {
+        values.push(first + i)
+    }
+    for i in 0..n {
+        let remaining = n - i
+        let selected = i + next(mut state) % remaining
+        let temporary = values[i]
+        values[i] = values[selected]
+        values[selected] = temporary
+    }
+    values
+}

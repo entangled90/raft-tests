@@ -1,0 +1,230 @@
+namespace raft
+
+priv fn replication_case(messages: Vec<raft.raftpb.Message>, expected_committed: u64) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    for message in messages {
+        network_send_one(mut network, message)?
+    }
+    let proposals: Vec<raft.raftpb.Message> = []
+    for message in messages {
+        if (message.message_type ?? .MsgHup) is .MsgProp {
+            proposals.push(message.clone())
+        }
+    }
+    for id in ids_by_size(3) {
+        let node = network_take(mut network, id)?
+        assert node.raft_log.committed == expected_committed
+        let entries = next_test_entries(mut node)?
+        network_put(mut network, id, move node)
+        let data_entries: Vec<raft.raftpb.Entry> = []
+        for entry in entries {
+            if entry.data is .Some(_) {
+                data_entries.push(entry.clone())
+            }
+        }
+        assert data_entries.len() == proposals.len()
+        for index in 0..proposals.len() {
+            assert data_entries[index].data == proposals[index].entries[0].data
+        }
+    }
+}
+
+test "M6 core log replication" {
+    replication_case([proposal_message(std.bytes.of_str("somedata"))], 2)?
+    replication_case([
+        proposal_message(std.bytes.of_str("somedata")),
+        raft.raftpb.Message { from_id: .Some(1), to_id: .Some(2), message_type: .Some(.MsgHup) },
+        raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(2), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+        },
+    ], 4)?
+}
+
+test "M6 core single node commit" {
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1] })?
+    let network = network_new([.Node(node)], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    assert network_node(network, 1)?.raft_log.committed == 3
+}
+
+test "M6 core cannot commit without new term entry" {
+    let network = network_new([.New, .New, .New, .New, .New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_cut(mut network, 1, 3)
+    network_cut(mut network, 1, 4)
+    network_cut(mut network, 1, 5)
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    assert network_node(network, 1)?.raft_log.committed == 1
+
+    network_recover(mut network)
+    network_ignore(mut network, .MsgApp)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 2)?.raft_log.committed == 1
+
+    network_recover(mut network)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgBeat),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("some data")) }],
+    })?
+    assert network_node(network, 2)?.raft_log.committed == 5
+}
+
+test "M6 core commit without new term entry" {
+    let network = network_new([.New, .New, .New, .New, .New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_cut(mut network, 1, 3)
+    network_cut(mut network, 1, 4)
+    network_cut(mut network, 1, 5)
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    network_send_one(mut network, proposal_message(std.bytes.of_str("some data")))?
+    assert network_node(network, 1)?.raft_log.committed == 1
+    network_recover(mut network)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.raft_log.committed == 4
+}
+
+priv fn dueling_candidates(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    first.pre_vote = pre_vote
+    second.pre_vote = pre_vote
+    third.pre_vote = pre_vote
+    let peers: Vec<NetworkPeer> = [.Node(first), .Node(second), .Node(third)]
+    let network = network_new(peers, false)?
+    network_cut(mut network, 1, 3)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    if pre_vote {
+        assert network_node(network, 3)?.state is .StateFollower
+    } else {
+        assert network_node(network, 3)?.state is .StateCandidate
+    }
+    network_recover(mut network)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    let states = if pre_vote {
+        [StateType.StateLeader, StateType.StateFollower, StateType.StateFollower]
+    } else {
+        [StateType.StateFollower, StateType.StateFollower, StateType.StateFollower]
+    }
+    let terms: Vec<u64> = if pre_vote { [1, 1, 1] } else { [2, 2, 2] }
+    let last_indices: Vec<u64> = [1, 1, 0]
+    for id in ids_by_size(3) {
+        let node = network_node(network, id)?
+        assert node.state == states[id - 1]
+        assert node.term == terms[id - 1]
+        assert node.raft_log.last_index()? == last_indices[id - 1]
+    }
+}
+
+test "M6 core dueling candidates" {
+    dueling_candidates(false)?
+}
+
+test "M6 core dueling pre-candidates" {
+    dueling_candidates(true)?
+}
+
+test "M6 core candidate concedes to an established leader" {
+    let network = network_new([.New, .New, .New], false)?
+    network_isolate(mut network, 1)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    network_recover(mut network)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgBeat),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("force follower")) }],
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgBeat),
+    })?
+    let first = network_node(network, 1)?
+    assert first.state is .StateFollower
+    assert first.term == 1
+    let expected = test_entries(1, [1, 1])
+    expected[1].data = .Some(std.bytes.of_str("force follower"))
+    for id in ids_by_size(3) {
+        let node = network_node(network, id)?
+        assert node.raft_log.last_index()? == 2
+        assert node.raft_log.applied == 0
+        assert node.raft_log.applying == 0
+        assert node.raft_log.all_entries()? == expected
+    }
+}
+
+test "M6 core single node candidate" {
+    let network = network_new([.New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+}
+
+test "M6 core single node pre-candidate" {
+    let network = network_new([.New], true)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+}
+
+test "M6 core old messages are ignored" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgApp),
+        term: .Some(2), entries: test_entries(3, [2]),
+    })?
+    network_send_one(mut network, proposal_message(std.bytes.of_str("somedata")))?
+    let expected = test_entries(1, [1, 2, 3, 3])
+    expected[3].data = .Some(std.bytes.of_str("somedata"))
+    for id in ids_by_size(3) {
+        let node = network_node(network, id)?
+        assert node.raft_log.last_index()? == 4
+        assert node.raft_log.applied == 0
+        assert node.raft_log.applying == 0
+        assert node.raft_log.all_entries()? == expected
+    }
+}

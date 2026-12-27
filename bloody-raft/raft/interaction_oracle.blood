@@ -1,0 +1,68 @@
+namespace raft.interaction_oracle
+
+priv fn fixture_paths() -> Vec<str> {
+    [
+        "reference/etcd-raft/testdata/async_storage_writes.txt",
+        "reference/etcd-raft/testdata/async_storage_writes_append_aba_race.txt",
+        "reference/etcd-raft/testdata/campaign.txt",
+        "reference/etcd-raft/testdata/campaign_learner_must_vote.txt",
+        "reference/etcd-raft/testdata/checkquorum.txt",
+        "reference/etcd-raft/testdata/confchange_disable_validation.txt",
+        "reference/etcd-raft/testdata/confchange_v1_add_single.txt",
+        "reference/etcd-raft/testdata/confchange_v1_remove_leader.txt",
+        "reference/etcd-raft/testdata/confchange_v1_remove_leader_stepdown.txt",
+        "reference/etcd-raft/testdata/confchange_v2_add_double_auto.txt",
+        "reference/etcd-raft/testdata/confchange_v2_add_double_implicit.txt",
+        "reference/etcd-raft/testdata/confchange_v2_add_single_auto.txt",
+        "reference/etcd-raft/testdata/confchange_v2_add_single_explicit.txt",
+        "reference/etcd-raft/testdata/confchange_v2_replace_leader.txt",
+        "reference/etcd-raft/testdata/confchange_v2_replace_leader_stepdown.txt",
+        "reference/etcd-raft/testdata/forget_leader.txt",
+        "reference/etcd-raft/testdata/forget_leader_prevote_checkquorum.txt",
+        "reference/etcd-raft/testdata/forget_leader_read_only_lease_based.txt",
+        "reference/etcd-raft/testdata/heartbeat_resp_recovers_from_probing.txt",
+        "reference/etcd-raft/testdata/lagging_commit.txt",
+        "reference/etcd-raft/testdata/prevote.txt",
+        "reference/etcd-raft/testdata/prevote_checkquorum.txt",
+        "reference/etcd-raft/testdata/probe_and_replicate.txt",
+        "reference/etcd-raft/testdata/replicate_pause.txt",
+        "reference/etcd-raft/testdata/single_node.txt",
+        "reference/etcd-raft/testdata/slow_follower_after_compaction.txt",
+        "reference/etcd-raft/testdata/snapshot_succeed_via_app_resp.txt",
+        "reference/etcd-raft/testdata/snapshot_succeed_via_app_resp_behind.txt",
+    ]
+}
+
+priv fn replay(path: str) -> str needs { std.sys.Host } fails { raft.test_paths.PathError, std.sys.IoError, std.Malformed, raft.interaction.InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let summary = raft.interaction.replay_fixture(path)?
+    let cases = summary.cases
+    let behavioral = summary.behavioral_lines
+    let logger = summary.logger_lines
+    let read_states = summary.read_state_lines
+    "$path cases=$cases behavioral-lines=$behavioral logger-lines=$logger read-state-lines=$read_states\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { raft.test_paths.PathError, std.sys.IoError, std.Malformed, raft.interaction.InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-interaction-oracle all|FIXTURE")
+        return 2u8
+    }
+    let output = ""
+    if args[0] == "all" {
+        for path in fixture_paths() {
+            output.push(replay(path)?)
+        }
+    } else {
+        output.push(replay(args[0])?)
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-interaction-oracle: I/O failure")
+            1u8
+        }
+    }
+}

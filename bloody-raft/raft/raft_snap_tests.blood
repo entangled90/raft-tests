@@ -1,0 +1,107 @@
+namespace raft
+
+priv fn snap_testing_snapshot() -> raft.raftpb.Snapshot {
+    raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(11),
+            term: .Some(11),
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+        }),
+    }
+}
+
+priv fn snap_leader(peers: Vec<u64>) -> Raft<MemoryStorage> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let node = new_test_raft(1, peers)?
+    assert node.restore(snap_testing_snapshot())?
+    node.become_candidate()?
+    node.become_leader()?
+    node
+}
+
+priv fn snap_set_progress(mut node: Raft<MemoryStorage>, progress: raft.tracker.Progress) {
+    node.trk.progress.insert(2, progress.clone())
+}
+
+priv fn snap_progress(node: Raft<MemoryStorage>) -> raft.tracker.Progress fails { RaftError } {
+    node.trk.progress.get_cloned(2) ?? fail RaftError.Message { message: "missing progress" }
+}
+
+test "M6 snap sending snapshot sets pending snapshot" {
+    let node = snap_leader([1])?
+    let progress = snap_progress(node)?
+    progress.next = node.raft_log.first_index()?
+    snap_set_progress(mut node, progress)
+    let next = progress.next
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2),
+        to_id: .Some(1),
+        message_type: .Some(.MsgAppResp),
+        index: .Some(next - 1),
+        reject: .Some(true),
+    }))?
+    assert snap_progress(node)?.pending_snapshot == 11
+}
+
+test "M6 snap pending snapshot pauses replication" {
+    let node = snap_leader([1, 2])?
+    let progress = snap_progress(node)?
+    progress.become_snapshot(11)
+    snap_set_progress(mut node, progress)
+    let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+    let messages = read_test_messages(mut node)?
+    assert messages.is_empty()
+}
+
+test "M6 snap failure resumes probing at the previous next index" {
+    let node = snap_leader([1, 2])?
+    let progress = snap_progress(node)?
+    progress.next = 1
+    progress.become_snapshot(11)
+    snap_set_progress(mut node, progress)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2),
+        to_id: .Some(1),
+        message_type: .Some(.MsgSnapStatus),
+        reject: .Some(true),
+    }))?
+    let updated = snap_progress(node)?
+    assert updated.pending_snapshot == 0
+    assert updated.next == 1
+    assert updated.msg_app_flow_paused
+}
+
+test "M6 snap success resumes probing after the snapshot" {
+    let node = snap_leader([1, 2])?
+    let progress = snap_progress(node)?
+    progress.next = 1
+    progress.become_snapshot(11)
+    snap_set_progress(mut node, progress)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2),
+        to_id: .Some(1),
+        message_type: .Some(.MsgSnapStatus),
+        reject: .Some(false),
+    }))?
+    let updated = snap_progress(node)?
+    assert updated.pending_snapshot == 0
+    assert updated.next == 12
+    assert updated.msg_app_flow_paused
+}
+
+test "M6 snap append response aborts pending snapshot" {
+    let node = snap_leader([1, 2])?
+    let progress = snap_progress(node)?
+    progress.next = 1
+    progress.become_snapshot(11)
+    snap_set_progress(mut node, progress)
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2),
+        to_id: .Some(1),
+        message_type: .Some(.MsgAppResp),
+        index: .Some(11),
+    }))?
+    let updated = snap_progress(node)?
+    assert updated.pending_snapshot == 0
+    assert updated.next == 13
+    assert updated.inflights.count() == 1
+}

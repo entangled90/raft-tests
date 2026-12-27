@@ -1,0 +1,274 @@
+namespace raft
+
+priv enum NetworkPeer {
+    New
+    Node(Raft<MemoryStorage>)
+    Discard
+}
+
+@derive(Copy, Eq)
+priv enum NetworkHook {
+    NoHook
+    DelayHeartbeatResponses
+    DelaySuccessfulAppendFromThree
+    InspectAppSizes
+}
+
+@derive(Copy, Eq, Hash)
+priv struct NetworkConnection {
+    from: u64
+    to: u64
+}
+
+priv struct TestNetwork {
+    peers: Map<u64, NetworkPeer> = Map.new()
+    dropped: Set<NetworkConnection> = Set.new()
+    ignored: Set<raft.raftpb.MessageType> = Set.new()
+    hook: NetworkHook = .NoHook
+    deferred: Vec<raft.raftpb.Message> = []
+    // Recorded MsgApp entry-data sizes when hook is InspectAppSizes (port of
+    // Go's msgHook inspection for TestAppendPagination).
+    app_sizes: Vec<u64> = []
+}
+
+priv fn network_storage(conf_state: raft.raftpb.ConfState) -> MemoryStorage fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata { conf_state: .Some(conf_state.clone()) }),
+    })?
+    storage
+}
+
+priv fn network_raft(id: u64, conf_state: raft.raftpb.ConfState) -> Raft<MemoryStorage> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    Raft.new(test_config(id, network_storage(conf_state)?))?
+}
+
+priv fn network_new(peers: Vec<NetworkPeer>, pre_vote: bool) -> TestNetwork fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let size = peers.len()
+    let ids = ids_by_size(size)
+    let network = TestNetwork {}
+    for index in 0..size {
+        let id = index + 1
+        let peer = peers[index].clone()
+        match peer {
+            .New => {
+                let storage = storage_with_peers(ids)?
+                let config = test_config(id, storage)
+                config.pre_vote = pre_vote
+                let node = Raft.new(config)?
+                network.peers.insert(id, .Node(node))
+            }
+            .Node(node) => {
+                let learners = node.trk.config.learners.clone()
+                let max_inflight = node.trk.max_inflight
+                let max_inflight_bytes = node.trk.max_inflight_bytes
+                let term = node.term
+                node.id = id
+                node.trk = raft.tracker.make_progress_tracker(max_inflight, max_inflight_bytes)
+                node.trk.config.learners = learners.clone()
+                for peer_id in ids {
+                    let is_learner = if learners is .Some(items) { items.contains(peer_id) } else { false }
+                    if !is_learner {
+                        node.trk.config.voters.first.voters.insert(peer_id)
+                    }
+                    let progress = raft.tracker.Progress.new(0, 0, raft.tracker.Inflights.new(max_inflight, max_inflight_bytes))
+                    progress.is_learner = is_learner
+                    node.trk.progress.insert(peer_id, progress)
+                }
+                node.reset(term)?
+                network.peers.insert(id, .Node(node))
+            }
+            .Discard => {
+                network.peers.insert(id, .Discard)
+            }
+        }
+    }
+    network
+}
+
+priv fn network_node(network: TestNetwork, id: u64) -> Raft<MemoryStorage> fails { RaftError } {
+    let peer = network.peers.get_cloned(id) ?? fail RaftError.Message { message: "missing network peer" }
+    match peer {
+        .Node(node) => node
+        _ => fail RaftError.Message { message: "network peer is not a raft node" }
+    }
+}
+
+priv fn network_is_node(network: TestNetwork, id: u64) -> bool {
+    network.peers.get_cloned(id) is .Some(.Node(_))
+}
+
+priv fn network_take(mut network: TestNetwork, id: u64) -> Raft<MemoryStorage> fails { RaftError } {
+    let peer = network.peers.remove(id) ?? fail RaftError.Message { message: "missing network peer" }
+    match peer {
+        .Node(node) => node
+        _ => fail RaftError.Message { message: "network peer is not a raft node" }
+    }
+}
+
+priv fn network_put(mut network: TestNetwork, id: u64, move node: Raft<MemoryStorage>) {
+    network.peers.insert(id, .Node(node))
+}
+
+priv fn take_test_after_append(mut node: Raft<MemoryStorage>) -> Vec<raft.raftpb.Message> {
+    std.mem.take(mut node.msgs_after_append)
+}
+
+priv fn step_or_send_test(mut node: Raft<MemoryStorage>, messages: Vec<raft.raftpb.Message>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    for message in messages {
+        if (message.to_id ?? NONE) == node.id {
+            let _ = node.step(.Some(message.clone()))?
+        } else {
+            node.msgs.push(message.clone())
+        }
+    }
+}
+
+priv fn network_tick_node(mut network: TestNetwork, id: u64, count: u64) -> () fails { RaftError, LogError, raft.tracker.TrackerError } {
+    let node = network_take(mut network, id)?
+    for _ in 0..count {
+        let _ = node.tick()?
+    }
+    network_put(mut network, id, move node)
+}
+
+priv fn network_advance_node(mut network: TestNetwork, id: u64) -> () fails { RaftError, LogError, raft.tracker.TrackerError } {
+    let node = network_take(mut network, id)?
+    advance_test_messages(mut node)?
+    network_put(mut network, id, move node)
+}
+
+priv fn network_set_randomized_timeout(mut network: TestNetwork, id: u64, timeout: u64) -> () fails { RaftError } {
+    let node = network_take(mut network, id)?
+    node.randomized_election_timeout = timeout
+    network_put(mut network, id, move node)
+}
+
+priv fn network_send_one(mut network: TestNetwork, message: raft.raftpb.Message) -> () fails { RaftError } {
+    network_send(mut network, [message.clone()])?
+}
+
+priv fn network_send(mut network: TestNetwork, messages: Vec<raft.raftpb.Message>) -> () fails { RaftError } {
+    let queue = messages.clone()
+    let initial_count = queue.len()
+    let cursor = 0
+    while cursor < queue.len() {
+        let message = queue[cursor].clone()
+        cursor += 1
+        if cursor > initial_count {
+            let message_type = message.message_type ?? .MsgHup
+            if network.ignored.contains(message_type) {
+                continue
+            }
+            let connection = NetworkConnection { from: message.from_id ?? NONE, to: message.to_id ?? NONE }
+            if network.dropped.contains(connection) {
+                continue
+            }
+            if network.hook is .InspectAppSizes && message_type is .MsgApp {
+                let size: u64 = 0
+                for i in 0..message.entries.len() {
+                    if message.entries[i].data is .Some(data) {
+                        size += data.len()
+                    }
+                }
+                network.app_sizes.push(size)
+            }
+            let defer = match network.hook {
+                .NoHook => false
+                .DelayHeartbeatResponses => message_type is .MsgHeartbeatResp
+                .DelaySuccessfulAppendFromThree => message_type is .MsgAppResp && (message.from_id ?? NONE) == 3 && !(message.reject ?? false)
+                .InspectAppSizes => false
+            }
+            if defer {
+                network.deferred.push(message.clone())
+                continue
+            }
+        }
+        let to = message.to_id ?? NONE
+        let peer = network.peers.remove(to) ?? fail RaftError.Message { message: "missing network peer" }
+        match peer {
+            .Node(node) => {
+                let _ = try {
+                    let _ = node.step(.Some(message.clone()))?
+                    advance_test_messages(mut node)?
+                    true
+                } catch {
+                    LogError.Compacted | LogError.Unavailable | LogError.SnapOutOfDate |
+                    LogError.SnapshotTemporarilyUnavailable | LogError.EntriesOutOfBounds { .. } |
+                    LogError.SnapshotOutOfBounds { .. } | LogError.CompactOutOfBounds { .. } |
+                    LogError.MissingEntry { .. } | LogError.EmptyAppend | LogError.InvalidSlice { .. } |
+                    LogError.SliceOutOfBounds { .. } | LogError.ConflictWithCommitted { .. } |
+                    LogError.AppendBeforeCommitted { .. } | LogError.CommitOutOfBounds { .. } |
+                    LogError.AppliedOutOfBounds { .. } | LogError.ApplyingOutOfBounds { .. } |
+                    LogError.ApplyingSizeNotPositive { .. } | LogError.EmptyScan { .. } |
+                    LogError.UnexpectedStorage => false
+                    RaftError.Message { .. } | RaftError.ProposalDropped => false
+                    raft.tracker.TrackerError.InflightsFull |
+                    raft.tracker.TrackerError.UnhandledState { .. } |
+                    raft.tracker.TrackerError.UnexpectedState |
+                    raft.tracker.TrackerError.InvalidStateType { .. } => false
+                }
+                let outgoing = std.mem.take(mut node.msgs)
+                network.peers.insert(to, .Node(node))
+                for outgoing_message in outgoing {
+                    queue.push(outgoing_message.clone())
+                }
+            }
+            .Discard => {
+                network.peers.insert(to, .Discard)
+            }
+            .New => {
+                network.peers.insert(to, .New)
+            }
+        }
+    }
+}
+
+priv fn network_cut(mut network: TestNetwork, one: u64, other: u64) {
+    let _ = network.dropped.insert(NetworkConnection { from: one, to: other })
+    let _ = network.dropped.insert(NetworkConnection { from: other, to: one })
+}
+
+priv fn network_isolate(mut network: TestNetwork, id: u64) {
+    for other in ids_by_size(network.peers.len()) {
+        if other != id {
+            network.dropped.insert(NetworkConnection { from: id, to: other })
+            network.dropped.insert(NetworkConnection { from: other, to: id })
+        }
+    }
+}
+
+priv fn network_ignore(mut network: TestNetwork, message_type: raft.raftpb.MessageType) {
+    let _ = network.ignored.insert(message_type)
+}
+
+priv fn network_recover(mut network: TestNetwork) {
+    network.dropped = Set.new()
+    network.ignored = Set.new()
+}
+
+priv fn network_take_deferred(mut network: TestNetwork) -> Vec<raft.raftpb.Message> {
+    std.mem.take(mut network.deferred)
+}
+
+priv fn network_ents(pre_vote: bool, terms: Vec<u64>) -> NetworkPeer fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let storage = MemoryStorage.new()
+    for index in 0..terms.len() {
+        storage.append([raft.raftpb.Entry { index: .Some(index + 1), term: .Some(terms[index]) }])?
+    }
+    let config = test_config(1, storage)
+    config.pre_vote = pre_vote
+    let node = Raft.new(config)?
+    node.reset(terms[terms.len() - 1])?
+    .Node(node)
+}
+
+priv fn network_voted(pre_vote: bool, vote: u64, term: u64) -> NetworkPeer fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let storage = MemoryStorage.new()
+    storage.set_hard_state(.Some(raft.raftpb.HardState { vote: .Some(vote), term: .Some(term) }))
+    let config = test_config(1, storage)
+    config.pre_vote = pre_vote
+    let node = Raft.new(config)?
+    node.reset(term)?
+    .Node(node)
+}

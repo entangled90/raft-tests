@@ -1,0 +1,216 @@
+namespace raft
+
+test "M6 core leader steps down only when quorum is lost" {
+    let active = new_test_raft(1, [1, 2, 3])?
+    active.check_quorum = true
+    active.become_candidate()?
+    active.become_leader()?
+    for _ in 0..active.election_timeout + 1 {
+        let term = active.term
+        let _ = active.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), message_type: .Some(.MsgHeartbeatResp), term: .Some(term),
+        }))?
+        let _ = active.tick()?
+    }
+    assert active.state is .StateLeader
+
+    let lost = new_test_raft(1, [1, 2, 3])?
+    lost.check_quorum = true
+    lost.become_candidate()?
+    lost.become_leader()?
+    for _ in 0..lost.election_timeout + 1 {
+        let _ = lost.tick()?
+    }
+    assert lost.state is .StateFollower
+}
+
+priv fn check_quorum_network() -> TestNetwork fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    first.check_quorum = true
+    second.check_quorum = true
+    third.check_quorum = true
+    network_new([.Node(first), .Node(second), .Node(third)], false)?
+}
+
+test "M6 core leader superseding with check quorum" {
+    let network = check_quorum_network()?
+    let timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 2, timeout + 1)?
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 3)?.state is .StateFollower
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 3)?.state is .StateCandidate
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 3)?.state is .StateLeader
+}
+
+test "M6 core leader election with check quorum" {
+    let network = check_quorum_network()?
+    let first_timeout = network_node(network, 1)?.election_timeout
+    let second_timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 1, first_timeout + 1)?
+    network_set_randomized_timeout(mut network, 2, second_timeout + 2)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 3)?.state is .StateFollower
+    network_set_randomized_timeout(mut network, 1, first_timeout + 1)?
+    network_set_randomized_timeout(mut network, 2, second_timeout + 2)?
+    network_tick_node(mut network, 1, first_timeout)?
+    network_tick_node(mut network, 2, second_timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateLeader
+}
+
+test "M6 core higher term frees stuck candidate with check quorum" {
+    let network = check_quorum_network()?
+    let timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 2, timeout + 1)?
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_isolate(mut network, 1)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    let second_term = network_node(network, 2)?.term
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateCandidate
+    assert network_node(network, 3)?.term == second_term + 1
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    let second_term = network_node(network, 2)?.term
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateCandidate
+    assert network_node(network, 3)?.term == second_term + 2
+
+    network_recover(mut network)
+    let leader_term = network_node(network, 1)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(3), message_type: .Some(.MsgHeartbeat), term: .Some(leader_term),
+    })?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 1)?.term == network_node(network, 3)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 3)?.state is .StateLeader
+}
+
+test "M6 core non-promotable voter with check quorum" {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1] })?
+    first.check_quorum = true
+    second.check_quorum = true
+    let network = network_new([.Node(first), .Node(second)], false)?
+    let timeout = network_node(network, 2)?.election_timeout
+    network_set_randomized_timeout(mut network, 2, timeout + 1)?
+    let node = network_take(mut network, 2)?
+    let change = raft.raftpb.conf_change_v1_as_v2(raft.raftpb.ConfChange {
+        change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(2),
+    })
+    let _ = node.apply_conf_change(change)?
+    assert !node.promotable()
+    network_put(mut network, 2, move node)
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 2)?.lead == 1
+}
+
+priv fn disruptive_network(pre_vote: bool) -> TestNetwork fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    first.check_quorum = true
+    second.check_quorum = true
+    third.check_quorum = true
+    first.become_follower(1, NONE)?
+    second.become_follower(1, NONE)?
+    third.become_follower(1, NONE)?
+    first.pre_vote = pre_vote
+    second.pre_vote = pre_vote
+    third.pre_vote = pre_vote
+    network_new([.Node(first), .Node(second), .Node(third)], false)?
+}
+
+test "M6 core disruptive follower forces leader step down" {
+    let network = disruptive_network(false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateFollower
+    let timeout = network_node(network, 3)?.election_timeout
+    network_set_randomized_timeout(mut network, 3, timeout + 2)?
+    network_tick_node(mut network, 3, timeout + 1)?
+    network_tick_node(mut network, 3, 1)?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateCandidate
+    assert network_node(network, 1)?.term == 2
+    assert network_node(network, 2)?.term == 2
+    assert network_node(network, 3)?.term == 3
+    let leader_term = network_node(network, 1)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(3), term: .Some(leader_term), message_type: .Some(.MsgHeartbeat),
+    })?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateCandidate
+    assert network_node(network, 1)?.term == 3
+    assert network_node(network, 2)?.term == 2
+    assert network_node(network, 3)?.term == 3
+}
+
+test "M6 core disruptive follower pre-vote does not force step down" {
+    let network = disruptive_network(false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_isolate(mut network, 3)
+    for _ in 0..3 {
+        network_send_one(mut network, proposal_message(std.bytes.of_str("somedata")))?
+    }
+    for id in ids_by_size(3) {
+        let node = network_take(mut network, id)?
+        node.pre_vote = true
+        network_put(mut network, id, move node)
+    }
+    network_recover(mut network)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(3), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StatePreCandidate
+    assert network_node(network, 1)?.term == 2
+    assert network_node(network, 2)?.term == 2
+    assert network_node(network, 3)?.term == 2
+    let leader_term = network_node(network, 1)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(3), term: .Some(leader_term), message_type: .Some(.MsgHeartbeat),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+}

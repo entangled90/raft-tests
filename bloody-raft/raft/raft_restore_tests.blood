@@ -1,0 +1,198 @@
+namespace raft
+
+priv fn restore_snapshot(conf_state: raft.raftpb.ConfState) -> raft.raftpb.Snapshot {
+    raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(11), term: .Some(11), conf_state: .Some(conf_state.clone()),
+        }),
+    }
+}
+
+test "M6 core restore" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2, 3] })
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1, 2] })?
+    assert node.restore(snapshot.clone())?
+    assert node.raft_log.last_index()? == 11
+    assert node.raft_log.term(11)? == 11
+    assert node.trk.voter_nodes() == [1, 2, 3]
+    assert !node.restore(snapshot)?
+    for _ in 0..node.randomized_election_timeout {
+        let _ = node.tick()?
+    }
+    assert node.state is .StateFollower
+}
+
+test "M6 core restore with learner" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2], learners: [3] })
+    let config = test_config(3, network_storage(raft.raftpb.ConfState { voters: [1, 2], learners: [3] })?)
+    config.election_tick = 8
+    config.heartbeat_tick = 2
+    let node = Raft.new(config)?
+    assert node.restore(snapshot.clone())?
+    assert node.raft_log.last_index()? == 11
+    assert node.raft_log.term(11)? == 11
+    assert node.trk.voter_nodes().len() == 2
+    assert (node.trk.learner_nodes() ?? []).len() == 1
+    for id in [1u64, 2] {
+        let progress = node.trk.progress.get_view(id) ?? fail RaftError.Message { message: "missing progress" }
+        assert !progress.is_learner
+    }
+    let progress = node.trk.progress.get_view(3) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.is_learner
+    assert !node.restore(snapshot)?
+}
+
+test "M6 core restore with outgoing voters" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [2, 3, 4], voters_outgoing: [1, 2, 3] })
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1, 2] })?
+    assert node.restore(snapshot.clone())?
+    assert node.raft_log.last_index()? == 11
+    assert node.raft_log.term(11)? == 11
+    assert node.trk.voter_nodes() == [1, 2, 3, 4]
+    assert !node.restore(snapshot)?
+    for _ in 0..node.randomized_election_timeout {
+        let _ = node.tick()?
+    }
+    assert node.state is .StateFollower
+}
+
+test "M6 core restore demotes voter to learner" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2], learners: [3] })
+    let node = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    assert !node.is_learner
+    assert node.restore(snapshot)?
+    assert node.is_learner
+}
+
+test "M6 core restore promotes learner" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2, 3] })
+    let node = network_raft(3, raft.raftpb.ConfState { voters: [1, 2], learners: [3] })?
+    assert node.is_learner
+    assert node.restore(snapshot)?
+    assert !node.is_learner
+}
+
+test "M6 core learner receives snapshot" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1], learners: [2] })
+    let first = network_raft(1, learner_conf_state())?
+    let second = network_raft(2, learner_conf_state())?
+    assert first.restore(snapshot.clone())?
+    let pending = first.raft_log.next_unstable_snapshot() ?? fail RaftError.Message { message: "missing snapshot" }
+    first.raft_log.storage.apply_snapshot(pending)?
+    first.applied_snap(pending)?
+    let network = network_new([.Node(first), .Node(second)], false)?
+    let timeout = network_node(network, 1)?.election_timeout
+    network_set_randomized_timeout(mut network, 1, timeout)?
+    network_tick_node(mut network, 1, timeout)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+    })?
+    assert network_node(network, 1)?.raft_log.committed == network_node(network, 2)?.raft_log.committed
+}
+
+test "M6 core restore ignores old snapshot and fast forwards matching commit" {
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1, 2] })?
+    let _ = node.raft_log.append(test_entries(1, [1, 1, 1]))?
+    node.raft_log.commit_to(1)?
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2] })
+    snapshot.metadata = .Some(raft.raftpb.SnapshotMetadata {
+        index: .Some(1), term: .Some(1),
+        conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+    })
+    assert !node.restore(snapshot.clone())?
+    assert node.raft_log.committed == 1
+    snapshot.metadata = .Some(raft.raftpb.SnapshotMetadata {
+        index: .Some(2), term: .Some(1),
+        conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+    })
+    assert !node.restore(snapshot)?
+    assert node.raft_log.committed == 2
+}
+
+test "M6 core provide snapshot" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2] })
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1] })?
+    assert node.restore(snapshot)?
+    node.become_candidate()?
+    node.become_leader()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.next = node.raft_log.first_index()?
+        node.trk.progress.insert(2, progress)
+    }
+    let next = (node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }).next
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgAppResp),
+        index: .Some(next - 1), reject: .Some(true),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgSnap)
+}
+
+test "M6 core ignore providing snapshot to inactive peer" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2] })
+    let node = network_raft(1, raft.raftpb.ConfState { voters: [1] })?
+    assert node.restore(snapshot)?
+    node.become_candidate()?
+    node.become_leader()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.next = node.raft_log.first_index()? - 1
+        progress.recent_active = false
+        node.trk.progress.insert(2, progress)
+    }
+    let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+    assert read_test_messages(mut node)?.is_empty()
+}
+
+test "M6 core restore from snapshot message" {
+    let snapshot = restore_snapshot(raft.raftpb.ConfState { voters: [1, 2] })
+    let node = network_raft(2, raft.raftpb.ConfState { voters: [1, 2] })?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgSnap), from_id: .Some(1), term: .Some(2), snapshot: .Some(snapshot),
+    }))?
+    assert node.lead == 1
+}
+
+test "M6 core slow node restore" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_isolate(mut network, 3)
+    for _ in 0..101 {
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry {}],
+        })?
+    }
+    let leader = network_take(mut network, 1)?
+    let _ = next_test_entries(mut leader)?
+    let applied = leader.raft_log.applied
+    let voters = leader.trk.voter_nodes()
+    let _ = leader.raft_log.storage.create_snapshot(applied, .Some(raft.raftpb.ConfState { voters }), .None)?
+    leader.raft_log.storage.compact(applied)?
+    network_put(mut network, 1, move leader)
+    network_recover(mut network)
+    let attempts: u64 = 0
+    loop {
+        network_send_one(mut network, raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+        })?
+        let leader = network_node(network, 1)?
+        let progress = leader.trk.progress.get_view(3) ?? fail RaftError.Message { message: "missing progress" }
+        if progress.recent_active {
+            break
+        }
+        attempts += 1
+        assert attempts < 1000
+    }
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {}],
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {}],
+    })?
+    assert network_node(network, 1)?.raft_log.committed == network_node(network, 3)?.raft_log.committed
+}

@@ -1,0 +1,156 @@
+namespace raft
+
+priv struct FastRejectCase {
+    leader_log: Vec<raft.raftpb.Entry>
+    follower_log: Vec<raft.raftpb.Entry>
+    follower_compact: u64
+    reject_hint_term: u64
+    reject_hint_index: u64
+    next_append_term: u64
+    next_append_index: u64
+}
+
+test "M6 core fast log rejection matches every upstream case" {
+    let cases: Vec<FastRejectCase> = [
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 2, 2, 4, 4, 4, 4]),
+            follower_log: test_entries(1, [1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]),
+            follower_compact: 0, reject_hint_term: 3, reject_hint_index: 7, next_append_term: 2, next_append_index: 3,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 2, 2, 3, 4, 4, 4, 5]),
+            follower_log: test_entries(1, [1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]),
+            follower_compact: 0, reject_hint_term: 3, reject_hint_index: 8, next_append_term: 3, next_append_index: 4,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 1, 1, 1]),
+            follower_log: test_entries(1, [1, 2, 2, 4]),
+            follower_compact: 0, reject_hint_term: 1, reject_hint_index: 1, next_append_term: 1, next_append_index: 1,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 1, 1, 1, 1, 1]),
+            follower_log: test_entries(1, [1, 2, 2, 4]),
+            follower_compact: 0, reject_hint_term: 1, reject_hint_index: 1, next_append_term: 1, next_append_index: 1,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 1, 1, 1]),
+            follower_log: test_entries(1, [1, 2, 2, 4, 4, 4]),
+            follower_compact: 0, reject_hint_term: 1, reject_hint_index: 1, next_append_term: 1, next_append_index: 1,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 1, 1, 4, 5]),
+            follower_log: test_entries(1, [1, 1, 1, 4]),
+            follower_compact: 0, reject_hint_term: 4, reject_hint_index: 4, next_append_term: 4, next_append_index: 4,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [2, 5, 5, 5, 5, 5, 5, 5, 5]),
+            follower_log: test_entries(1, [2, 4, 4, 4, 4, 4]),
+            follower_compact: 0, reject_hint_term: 4, reject_hint_index: 6, next_append_term: 2, next_append_index: 1,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [2, 2, 2, 2, 2]),
+            follower_log: test_entries(1, [2, 4, 4, 4, 4, 4, 4, 4]),
+            follower_compact: 0, reject_hint_term: 2, reject_hint_index: 1, next_append_term: 2, next_append_index: 1,
+        },
+        FastRejectCase {
+            leader_log: test_entries(1, [1, 1, 3]),
+            follower_log: test_entries(1, [1, 1, 3, 3, 3]),
+            follower_compact: 5, reject_hint_term: 0, reject_hint_index: 3, next_append_term: 1, next_append_index: 2,
+        },
+    ]
+    for case in cases {
+        let leader_storage = storage_with_peers([1, 2, 3])?
+        leader_storage.append(case.leader_log.clone())?
+        let last = case.leader_log[case.leader_log.len() - 1].clone()
+        let last_term = last.term ?? 0
+        let last_index = last.index ?? 0
+        leader_storage.set_hard_state(.Some(raft.raftpb.HardState {
+            term: .Some(last_term - 1), commit: .Some(last_index),
+        }))
+        let leader = Raft.new(test_config(1, leader_storage))?
+        leader.become_candidate()?
+        leader.become_leader()?
+
+        let follower_storage = storage_with_peers([1, 2, 3])?
+        follower_storage.append(case.follower_log.clone())?
+        follower_storage.set_hard_state(.Some(raft.raftpb.HardState {
+            term: .Some(last_term), vote: .Some(1), commit: .Some(0),
+        }))
+        let follower = Raft.new(test_config(2, follower_storage))?
+        if case.follower_compact != 0 {
+            follower.raft_log.storage.compact(case.follower_compact)?
+        }
+        let _ = follower.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(2), message_type: .Some(.MsgHeartbeat),
+        }))?
+        let messages = read_test_messages(mut follower)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgHeartbeatResp)
+        let _ = leader.step(.Some(messages[0].clone()))?
+        let messages = read_test_messages(mut leader)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgApp)
+        let _ = follower.step(.Some(messages[0].clone()))?
+        let messages = read_test_messages(mut follower)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgAppResp)
+        assert messages[0].reject == .Some(true)
+        assert (messages[0].log_term ?? 0) == case.reject_hint_term
+        assert (messages[0].reject_hint ?? 0) == case.reject_hint_index
+        let _ = leader.step(.Some(messages[0].clone()))?
+        let messages = read_test_messages(mut leader)?
+        assert messages.len() == 1
+        assert (messages[0].log_term ?? 0) == case.next_append_term
+        assert (messages[0].index ?? 0) == case.next_append_index
+    }
+}
+
+priv fn reordered_expect_one(mut node: Raft<MemoryStorage>) -> raft.raftpb.Message fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    messages[0].clone()
+}
+
+test "M6 core log replication with reordered messages" {
+    let leader = new_test_raft(1, [1, 2])?
+    leader.become_candidate()?
+    leader.become_leader()?
+    let _ = read_test_messages(mut leader)?
+    if leader.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        leader.trk.progress.insert(2, progress)
+    }
+    let follower = new_test_raft(2, [1, 2])?
+
+    assert append_entry(mut leader, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+    leader.send_append(2)?
+    let first = reordered_expect_one(mut leader)?
+    assert append_entry(mut leader, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+    leader.send_append(2)?
+    let second = reordered_expect_one(mut leader)?
+
+    let _ = follower.step(.Some(second))?
+    let delayed = reordered_expect_one(mut follower)?
+    assert delayed.reject == .Some(true)
+    assert (delayed.reject_hint ?? 0) == 0
+    assert delayed.index == .Some(2)
+
+    let _ = follower.step(.Some(first))?
+    let accepted = reordered_expect_one(mut follower)?
+    assert accepted.reject != .Some(true)
+    assert accepted.index == .Some(2)
+    let _ = leader.step(.Some(accepted))?
+    let _ = reordered_expect_one(mut leader)?
+    let progress = leader.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.r#match == 2
+
+    let _ = leader.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgUnreachable),
+    }))?
+    let progress = leader.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.state is .StateProbe
+    let _ = leader.step(.Some(delayed))?
+    let message = reordered_expect_one(mut leader)?
+    let progress = leader.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert (message.index ?? 0) == progress.r#match
+}

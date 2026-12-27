@@ -1,0 +1,37 @@
+schema=bloody-raft-m7-differential-v1
+scenario=confchange
+seed=5489
+peers=1,2,3
+async=false
+campaign
+ready vote
+persist vote
+advance vote
+step MsgVoteResp 2 1 0 0 0 0
+ready leader
+persist leader
+advance leader
+step MsgAppResp 2 1 0 1 0 0
+ready initial
+persist initial
+apply initial
+advance initial
+confchange v2 implicit r2,r3
+ready proposal
+persist proposal
+advance proposal
+step MsgAppResp 2 1 0 2 0 0
+ready commit
+persist commit
+apply commit
+advance commit
+ready auto
+persist auto
+advance auto
+step MsgAppResp 2 1 0 3 0 0
+ready leave
+persist leave
+apply leave
+advance leave
+ready final
+advance final
