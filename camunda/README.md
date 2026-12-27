@@ -162,10 +162,12 @@ own, so no client-side position ordering is required.
 
 ### Storage is on the commit critical path (unlike Aeron)
 
-Zeebe couples the durable journal write to consensus: the leader and followers
-append to segmented journal files *before* a quorum is reached, so commit
-latency includes the file write. Aeron instead decouples consensus from its
-archive, so its commit latency does not wait on disk.
+Both systems put their durable-log write on the measured round-trip path; they
+differ in defaults and magnitude, not in coupled-vs-decoupled. Zeebe appends to
+segmented journal files *before* a quorum is reached, so commit latency includes
+the file write. Aeron's archive records the log on the same path too — enabling
+its fsync (`aeron.archive.file.sync.level=2`) slows its round-trip ~10× (see
+[aeron/README.md](../aeron/README.md)).
 
 The single biggest lever, though, is **whether the leader fsyncs on the commit
 path**, controlled by `--flusher`. When the leader advances the commit index it
@@ -192,8 +194,20 @@ fsync, not the raw file write, is what made the first Camunda numbers look
 
 **To compare fairly against this repo's no-fsync baseline, run Camunda with
 `--flusher noop`** (e.g. `make start FLUSHER=noop`). The residual gap to Aeron
-after that (~3–4×) is the inherent architectural difference — coupled vs
-decoupled durability, TCP/Netty vs UDP, batching — not fsync.
+after that (~3.8×) is the inherent architectural difference — TCP/Netty vs UDP,
+batching, thread model — not fsync.
+
+**For the durable-write comparison, match fsync on both sides:**
+
+| Durable config | client mean (virtiofs) | throughput |
+|---|---|---|
+| Aeron `SYNC_LEVEL=2` | ~4,000 µs | ~1,000 msg/s |
+| Camunda `direct` (default) | ~8,547 µs | ~467 msg/s |
+
+With fsync on both, Aeron is ~2.1× faster — far smaller than the ~20× the
+mismatched defaults (Camunda fsync vs Aeron no-fsync) suggested. Both durable
+numbers are inflated by virtiofs's slow fsync; on local NVMe both drop
+substantially.
 
 Storage still matters once fsync is off the path, but far less: with `noop`
 the journal on virtiofs (~1,417 µs) is essentially the same as on tmpfs
