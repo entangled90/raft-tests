@@ -71,7 +71,9 @@ public final class CamundaNode implements EchoServer.Handler {
         List<String> clientPeers,
         Path dataDir,
         Duration electionTimeout,
-        Duration heartbeatInterval) {}
+        Duration heartbeatInterval,
+        long segmentSizeBytes,
+        long freeDiskSpaceBytes) {}
 
     public static void main(final String[] args) throws Exception {
         final Config config = parseArgs(args);
@@ -134,7 +136,10 @@ public final class CamundaNode implements EchoServer.Handler {
         final RaftPartitionConfig partitionConfig = new RaftPartitionConfig();
         partitionConfig.setElectionTimeout(config.electionTimeout());
         partitionConfig.setHeartbeatInterval(config.heartbeatInterval());
-        partitionConfig.setStorageConfig(new RaftStorageConfig());
+        final RaftStorageConfig storageConfig = new RaftStorageConfig();
+        storageConfig.setSegmentSize(config.segmentSizeBytes());
+        storageConfig.setFreeDiskSpace(config.freeDiskSpaceBytes());
+        partitionConfig.setStorageConfig(storageConfig);
         partitionConfig.setEntryValidator(new NoopEntryValidator());
         partitionConfig.setMaxAppendsPerFollower(16);
         partitionConfig.setMaxAppendBatchSize(1024);
@@ -272,6 +277,8 @@ public final class CamundaNode implements EchoServer.Handler {
         Path dataDir = Path.of("/tmp/camunda-raft");
         Duration electionTimeout = Duration.ofMillis(2500);
         Duration heartbeatInterval = Duration.ofMillis(250);
+        long segmentSizeBytes = 32 * 1024 * 1024;
+        long freeDiskSpaceBytes = 1024 * 1024 * 1024;
 
         for (int i = 0; i < args.length - 1; i++) {
             switch (args[i]) {
@@ -286,10 +293,14 @@ public final class CamundaNode implements EchoServer.Handler {
                     Duration.ofMillis(Long.parseLong(args[++i]));
                 case "--heartbeat-interval-ms" -> heartbeatInterval =
                     Duration.ofMillis(Long.parseLong(args[++i]));
+                case "--segment-size-mb" -> segmentSizeBytes =
+                    Long.parseLong(args[++i]) * 1024 * 1024;
+                case "--free-disk-space-mb" -> freeDiskSpaceBytes =
+                    Long.parseLong(args[++i]) * 1024 * 1024;
             }
         }
 
         return new Config(memberId, host, clusterPort, clientPort, peers, clientPeers, dataDir,
-            electionTimeout, heartbeatInterval);
+            electionTimeout, heartbeatInterval, segmentSizeBytes, freeDiskSpaceBytes);
     }
 }

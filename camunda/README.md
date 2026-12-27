@@ -160,6 +160,29 @@ own, so no client-side position ordering is required.
    incur Nagle + delayed-ACK stalls (~40 ms per round trip). Both the server
    (on accepted sockets) and the client set `TCP_NODELAY`.
 
+### Storage is on the commit critical path (unlike Aeron)
+
+Zeebe couples the durable journal write to consensus: the leader and followers
+append to segmented journal files *before* a quorum is reached, so commit
+latency includes the file write. Aeron instead decouples consensus from its
+archive, so its commit latency does not wait on disk. The practical consequence
+is that **this benchmark is far more storage-sensitive than the Aeron one**.
+
+Measured on a local 3-node cluster (1 CPU per replica, closed loop, 4
+outstanding), the same run with the journal on the container's virtiofs vs on
+tmpfs:
+
+| Journal storage | server append→commit | client mean | throughput |
+|---|---|---|---|
+| virtiofs (shared/virtualized fs) | ~8,100 µs | ~8,100 µs | ~485 msg/s |
+| tmpfs (RAM) | ~1,465 µs | ~1,432 µs | ~2,775 msg/s |
+
+~5.7× from storage alone. On EC2, use instance storage (local NVMe) rather than
+a networked/slow filesystem for the node data directory, and set
+`--free-disk-space-mb` / `--segment-size-mb` to match. This is also why the
+root README cares about instance types and NVMe for the durable-write
+comparison.
+
 ### Building
 
 ```sh
