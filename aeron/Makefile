@@ -74,6 +74,14 @@ ARCHIVE_IDLE ?= org.agrona.concurrent.YieldingIdleStrategy
 # precisely this use. Set empty to fall back to normal election.
 APPOINTED_LEADER ?= 0
 LEADER_FLAG = $(if $(APPOINTED_LEADER),-Daeron.cluster.appointed.leader.id=$(APPOINTED_LEADER),)
+
+# Archive durability. aeron.archive.file.sync.level defaults to 0 (no fsync),
+# the no-fsync baseline used elsewhere in this repo. Set SYNC_LEVEL=2 for the
+# durable-write comparison -- fsyncs the data file and the catalog on write.
+# This puts a real fsync on the measured round-trip path (see README.md).
+SYNC_LEVEL ?= 0
+SYNC_OPTS = -Daeron.archive.file.sync.level=$(SYNC_LEVEL) \
+            -Daeron.archive.catalog.file.sync.level=$(SYNC_LEVEL)
 IDLE_OPTS = -Daeron.cluster.idle.strategy=$(SPIN_IDLE) \
             -Daeron.sender.idle.strategy=$(SPIN_IDLE) \
             -Daeron.receiver.idle.strategy=$(SPIN_IDLE) \
@@ -154,7 +162,7 @@ start:
 		ssh -n $(SSH_OPTS) $(SSH_USER)@$$host "$(CLEAN_NODE)" ; \
 		ssh -n $(SSH_OPTS) $(SSH_USER)@$$host \
 			"mkdir -p $(NODE_DIR) && cd $(NODE_DIR) && \
-			 { nohup java -cp 'libs/*' $(AERON_OPENS) $(JVM_OPTS) $(IDLE_OPTS) $(LEADER_FLAG) \
+			 { nohup java -cp 'libs/*' $(AERON_OPENS) $(JVM_OPTS) $(IDLE_OPTS) $(LEADER_FLAG) $(SYNC_OPTS) \
 			   -Daeron.cluster.ingress.channel='$(INGRESS_CHANNEL)' \
 			   -Daeron.cluster.tutorial.nodeId=$$id \
 			   -Daeron.cluster.tutorial.hostnames=$(HOSTNAMES) \

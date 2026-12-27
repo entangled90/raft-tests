@@ -7,6 +7,7 @@ instructions in its own README:
 - [`braft/`](braft/) — braft (C++, brpc), replicated atomic counter
 - [`openraft/`](openraft/) — openraft (Rust), HTTP key-value store
 - [`aeron/`](aeron/) — Aeron Cluster (Java, UDP), echo service
+- [`camunda/`](camunda/) — zeebe-atomix-cluster (Java, TCP/Netty), echo service
 
 The AWS harness below is shared across all of them.
 
@@ -89,19 +90,19 @@ what gets measured here rather than being a nice-to-have:
    knee charts throughout this README exist to find the highest offered rate at
    which that ratio still holds.
 
-### Why these three implementations
+### Why these implementations
 
-Three languages, chosen for where they actually show up in this space:
+Four languages, chosen for where they actually show up in this space:
 **C++** (braft, via brpc), because a large share of existing low-latency
-financial-systems code is C++; **Java** (Aeron Cluster), because Aeron is a
-widely used low-latency messaging library and Aeron Cluster is its raft
-implementation; and **Rust** (openraft), for Rust's rising adoption in the
-same space.
+financial-systems code is C++; **Java** (Aeron Cluster and Camunda's
+zeebe-atomix-cluster), because the JVM hosts both Aeron's low-latency
+messaging raft and the Raft layer behind Zeebe/Camunda 8; and **Rust**
+(openraft), for Rust's rising adoption in the same space.
 
 For the replicated state machine, each product runs the simplest example
 that ships with it — braft's atomic counter, openraft's key-value store,
-Aeron's echo service — rather than one custom state machine reimplemented
-identically across all three. That rests on an assumption: that these state
+Aeron's and Camunda's echo services — rather than one custom state machine
+reimplemented identically across all products. That rests on an assumption: that these state
 machines' own cost is negligible next to consensus, and similar enough across
 products not to bias the comparison. A shared, identical-logic state machine
 per product would test that assumption directly, and is not expected to

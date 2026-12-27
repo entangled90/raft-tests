@@ -161,7 +161,23 @@ Local 3-node runs are a functional smoke test only.
 comparable setting to the no-fsync baselines used elsewhere in this repo.
 Raising it to `2` is the durable-write comparison, and only then does moving
 the nodes to an instance type with local NVMe matter — see the root README's
-"Instance types".
+"Instance types". Run it with `make start SYNC_LEVEL=2`.
+
+The archive write **is** on the measured round-trip path, so fsync costs real
+latency here — it is not decoupled from consensus. Measured on a local 3-node
+cluster (1 CPU per replica, closed loop, 4 outstanding, 64 B payload) with the
+archive on the container's virtiofs:
+
+| `SYNC_LEVEL` | fsync? | client mean | p50 | throughput |
+|---|---|---|---|---|
+| `0` (default) | no | ~363–374 µs | ~310 µs | ~10,700–11,000 msg/s |
+| `2` (durable) | yes | ~4,000 µs | ~4,070 µs | ~1,000 msg/s |
+
+~10× from fsync alone on virtiofs, where fsync is very expensive. Because the
+no-fsync run is fast on the *same* virtiofs, the cost is specifically the
+fsync, not the filesystem in general — on local NVMe (EC2 instance storage)
+both numbers would be substantially lower. This is the number to compare
+against Camunda's `direct` flusher for the durable-write comparison.
 
 **Leader failure.** Verified by killing the leader mid-run: throughput goes to
 zero for the few seconds Aeron takes to elect a new leader, then recovers on
