@@ -48,6 +48,16 @@ JVM_OPTS ?= -Xms1G -Xmx1G -XX:+AlwaysPreTouch
 ELECTION_TIMEOUT_MS  ?= 2500
 HEARTBEAT_INTERVAL_MS ?= 250
 
+# Journal storage + durability. The flusher controls whether the leader fsyncs
+# the journal on the commit path: "direct" (the library default) fsyncs every
+# commit synchronously; "noop" disables fsync entirely (matches this repo's
+# no-fsync baseline -- braft -raft_sync=false, Aeron sync.level=0); "delayed"
+# batches fsync asynchronously off the commit path. See README.md.
+FLUSHER          ?= direct
+FLUSH_DELAY_MS   ?= 5
+SEGMENT_SIZE_MB  ?= 32
+FREE_DISK_SPACE_MB ?= 1024
+
 NODE_DIR    = /data/camunda
 CLIENT_DIR  = camunda
 NODE_MAIN   = io.raftbench.camunda.CamundaNode
@@ -103,6 +113,10 @@ start:
 			   --data-dir $(NODE_DIR)/data \
 			   --election-timeout-ms $(ELECTION_TIMEOUT_MS) \
 			   --heartbeat-interval-ms $(HEARTBEAT_INTERVAL_MS) \
+			   --flusher $(FLUSHER) \
+			   --flush-delay-ms $(FLUSH_DELAY_MS) \
+			   --segment-size-mb $(SEGMENT_SIZE_MB) \
+			   --free-disk-space-mb $(FREE_DISK_SPACE_MB) \
 			   > std.log 2>&1 < /dev/null & }" ; \
 	done
 

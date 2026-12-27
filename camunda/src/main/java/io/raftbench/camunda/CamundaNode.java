@@ -12,6 +12,8 @@ import io.atomix.raft.partition.RaftPartition;
 import io.atomix.raft.partition.RaftPartitionConfig;
 import io.atomix.raft.partition.RaftStorageConfig;
 import io.atomix.raft.partition.impl.RaftPartitionServer;
+import io.atomix.raft.storage.log.DelayedFlusher;
+import io.atomix.raft.storage.log.RaftLogFlusher;
 import io.atomix.raft.zeebe.EntryValidator.NoopEntryValidator;
 import io.atomix.raft.zeebe.ZeebeLogAppender;
 import io.atomix.utils.net.Address;
@@ -73,7 +75,9 @@ public final class CamundaNode implements EchoServer.Handler {
         Duration electionTimeout,
         Duration heartbeatInterval,
         long segmentSizeBytes,
-        long freeDiskSpaceBytes) {}
+        long freeDiskSpaceBytes,
+        String flusher,
+        long flushDelayMs) {}
 
     public static void main(final String[] args) throws Exception {
         final Config config = parseArgs(args);
@@ -139,7 +143,15 @@ public final class CamundaNode implements EchoServer.Handler {
         final RaftStorageConfig storageConfig = new RaftStorageConfig();
         storageConfig.setSegmentSize(config.segmentSizeBytes());
         storageConfig.setFreeDiskSpace(config.freeDiskSpaceBytes());
+        storageConfig.setFlusherFactory(switch (config.flusher()) {
+            case "noop" -> RaftLogFlusher.Factory::noop;
+            case "delayed" -> threadFactory -> new DelayedFlusher(
+                threadFactory.createContext(), Duration.ofMillis(config.flushDelayMs()));
+            default -> RaftLogFlusher.Factory::direct;
+        });
         partitionConfig.setStorageConfig(storageConfig);
+        System.out.println("Journal flusher='" + config.flusher() + "' factory="
+            + storageConfig.flusherFactory().getClass().getName());
         partitionConfig.setEntryValidator(new NoopEntryValidator());
         partitionConfig.setMaxAppendsPerFollower(16);
         partitionConfig.setMaxAppendBatchSize(1024);
@@ -279,6 +291,8 @@ public final class CamundaNode implements EchoServer.Handler {
         Duration heartbeatInterval = Duration.ofMillis(250);
         long segmentSizeBytes = 32 * 1024 * 1024;
         long freeDiskSpaceBytes = 1024 * 1024 * 1024;
+        String flusher = "direct";
+        long flushDelayMs = 5;
 
         for (int i = 0; i < args.length - 1; i++) {
             switch (args[i]) {
@@ -297,10 +311,13 @@ public final class CamundaNode implements EchoServer.Handler {
                     Long.parseLong(args[++i]) * 1024 * 1024;
                 case "--free-disk-space-mb" -> freeDiskSpaceBytes =
                     Long.parseLong(args[++i]) * 1024 * 1024;
+                case "--flusher" -> flusher = args[++i];
+                case "--flush-delay-ms" -> flushDelayMs = Long.parseLong(args[++i]);
             }
         }
 
         return new Config(memberId, host, clusterPort, clientPort, peers, clientPeers, dataDir,
-            electionTimeout, heartbeatInterval, segmentSizeBytes, freeDiskSpaceBytes);
+            electionTimeout, heartbeatInterval, segmentSizeBytes, freeDiskSpaceBytes, flusher,
+            flushDelayMs);
     }
 }

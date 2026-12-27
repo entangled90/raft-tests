@@ -165,23 +165,41 @@ own, so no client-side position ordering is required.
 Zeebe couples the durable journal write to consensus: the leader and followers
 append to segmented journal files *before* a quorum is reached, so commit
 latency includes the file write. Aeron instead decouples consensus from its
-archive, so its commit latency does not wait on disk. The practical consequence
-is that **this benchmark is far more storage-sensitive than the Aeron one**.
+archive, so its commit latency does not wait on disk.
 
-Measured on a local 3-node cluster (1 CPU per replica, closed loop, 4
-outstanding), the same run with the journal on the container's virtiofs vs on
-tmpfs:
+The single biggest lever, though, is **whether the leader fsyncs on the commit
+path**, controlled by `--flusher`. When the leader advances the commit index it
+calls `RaftLog.flush()` synchronously on the Raft thread
+(`RaftContext.setCommitIndex`), which delegates to the configured
+`RaftLogFlusher`:
 
-| Journal storage | server append→commit | client mean | throughput |
-|---|---|---|---|
-| virtiofs (shared/virtualized fs) | ~8,100 µs | ~8,100 µs | ~485 msg/s |
-| tmpfs (RAM) | ~1,465 µs | ~1,432 µs | ~2,775 msg/s |
+| `--flusher` | Class | fsync on commit path? | client mean (virtiofs) | throughput |
+|---|---|---|---|---|
+| `direct` (library default) | `DirectFlusher` | **yes** — `MappedByteBuffer.force()` every commit, on the Raft thread | ~8,547 µs | ~467 msg/s |
+| `delayed` | `DelayedFlusher` | no — batches fsync async after `--flush-delay-ms` | ~1,861 µs | ~2,130 msg/s |
+| `noop` | `NoopFlusher` | no — `flush()` is a no-op | ~1,417 µs | ~2,797 msg/s |
 
-~5.7× from storage alone. On EC2, use instance storage (local NVMe) rather than
-a networked/slow filesystem for the node data directory, and set
-`--free-disk-space-mb` / `--segment-size-mb` to match. This is also why the
-root README cares about instance types and NVMe for the durable-write
-comparison.
+(Measured on a local 3-node cluster, 1 CPU per replica, closed loop, 4
+outstanding, 64 B payload, journal on the container's virtiofs.)
+
+The default is **`direct`**, *not* `DelayedFlusher` — in 8.10.15
+`RaftStorageConfig.DEFAULT_FLUSHER_FACTORY` is `RaftLogFlusher.Factory::direct`.
+So out of the box Camunda pays a synchronous fsync per commit that Aeron
+(`aeron.archive.file.sync.level=0`) and braft (`-raft_sync=false`) do not. That
+fsync, not the raw file write, is what made the first Camunda numbers look
+~20× slower than Aeron: flipping to `noop` on the *same* storage recovers ~6×
+(8,547 → 1,417 µs).
+
+**To compare fairly against this repo's no-fsync baseline, run Camunda with
+`--flusher noop`** (e.g. `make start FLUSHER=noop`). The residual gap to Aeron
+after that (~3–4×) is the inherent architectural difference — coupled vs
+decoupled durability, TCP/Netty vs UDP, batching — not fsync.
+
+Storage still matters once fsync is off the path, but far less: with `noop`
+the journal on virtiofs (~1,417 µs) is essentially the same as on tmpfs
+(~1,432 µs), because the page-cache write is cheap either way. On EC2, still
+prefer instance storage (local NVMe) over a networked filesystem, and set
+`--segment-size-mb` / `--free-disk-space-mb` to match the instance.
 
 ### Building
 
@@ -244,3 +262,7 @@ all products and documented once in the root README's
 | `JVM_OPTS` | `start` | `-Xms1G -Xmx1G -XX:+AlwaysPreTouch` | node heap |
 | `ELECTION_TIMEOUT_MS` | `start` | `2500` | Raft election timeout (matches library default) |
 | `HEARTBEAT_INTERVAL_MS` | `start` | `250` | Raft heartbeat interval (matches library default) |
+| `FLUSHER` | `start` | `direct` | journal flusher: `direct` (fsync every commit), `noop` (no fsync — matches repo baseline), `delayed` (async batched fsync) |
+| `FLUSH_DELAY_MS` | `start` | `5` | flush delay when `FLUSHER=delayed` |
+| `SEGMENT_SIZE_MB` | `start` | `32` | journal segment size |
+| `FREE_DISK_SPACE_MB` | `start` | `1024` | min free disk space the journal requires |
