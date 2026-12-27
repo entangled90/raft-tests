@@ -273,12 +273,14 @@ public final class CamundaNode {
             payload = is.readAllBytes();
         }
 
-        // Serialize appends through a single thread so that positions are
-        // allocated in the same order as writes. The journal requires
-        // strictly monotonically increasing positions.
+        // Serialize only the (position-allocate + appendEntry) pair through a
+        // single thread so positions are allocated in submission order -- the
+        // journal requires strictly monotonically increasing positions. The
+        // commit wait happens here on the handler's virtual thread, not on the
+        // executor, so appends pipeline instead of fully serializing.
+        final CompletableFuture<Void> commitFuture = new CompletableFuture<>();
         appendExecutor.submit(() -> {
             final long position = nextPosition.getAndIncrement();
-            final CompletableFuture<Void> commitFuture = new CompletableFuture<>();
 
             appender.get().appendEntry(
                 position,
@@ -300,14 +302,14 @@ public final class CamundaNode {
                         commitFuture.completeExceptionally(error);
                     }
                 });
-
-            try {
-                commitFuture.get(30, TimeUnit.SECONDS);
-                respond(exchange, 200, payload);
-            } catch (final Exception e) {
-                respond(exchange, 500, e.getMessage() != null ? e.getMessage() : "commit failed");
-            }
         });
+
+        try {
+            commitFuture.get(30, TimeUnit.SECONDS);
+            respond(exchange, 200, payload);
+        } catch (final Exception e) {
+            respond(exchange, 500, e.getMessage() != null ? e.getMessage() : "commit failed");
+        }
     }
 
     private void respond(final HttpExchange exchange, final int status, final String body) {
