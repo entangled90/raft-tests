@@ -7,7 +7,7 @@
 include ../common.mk
 
 CLUSTER_PORT ?= 26502
-HTTP_PORT    ?= 8080
+CLIENT_PORT  ?= 8080
 
 # Load generator flags -- see src/main/java/.../Loadgen.java and README.md.
 # MODE=open (the default) emits at RATE on a fixed schedule and measures each
@@ -53,10 +53,10 @@ CLIENT_DIR  = camunda
 NODE_MAIN   = io.raftbench.camunda.CamundaNode
 CLIENT_MAIN = io.raftbench.camunda.Loadgen
 
-# Cluster peers (private IPs, cluster port) and HTTP endpoints (private IPs,
-# HTTP port). Member ids are 0, 1, 2 -- the index in the peer list.
+# Cluster peers (private IPs, cluster port) and client echo endpoints (private
+# IPs, client port). Member ids are 0, 1, 2 -- the index in the peer list.
 CLUSTER_PEERS = $(NODE1_PRIV):$(CLUSTER_PORT),$(NODE2_PRIV):$(CLUSTER_PORT),$(NODE3_PRIV):$(CLUSTER_PORT)
-HTTP_PEERS    = $(NODE1_PRIV):$(HTTP_PORT),$(NODE2_PRIV):$(HTTP_PORT),$(NODE3_PRIV):$(HTTP_PORT)
+CLIENT_PEERS  = $(NODE1_PRIV):$(CLIENT_PORT),$(NODE2_PRIV):$(CLIENT_PORT),$(NODE3_PRIV):$(CLIENT_PORT)
 
 KILL_NODE = pkill -9 -f '[C]amundaNode' 2>/dev/null; true
 KILL_CLIENT = pkill -9 -f '[L]oadgen' 2>/dev/null; true
@@ -97,8 +97,9 @@ start:
 			   --member-id $$id \
 			   --host 0.0.0.0 \
 			   --cluster-port $(CLUSTER_PORT) \
-			   --http-port $(HTTP_PORT) \
+			   --client-port $(CLIENT_PORT) \
 			   --peers '$(CLUSTER_PEERS)' \
+			   --client-peers '$(CLIENT_PEERS)' \
 			   --data-dir $(NODE_DIR)/data \
 			   --election-timeout-ms $(ELECTION_TIMEOUT_MS) \
 			   --heartbeat-interval-ms $(HEARTBEAT_INTERVAL_MS) \
@@ -117,7 +118,7 @@ client:
 	ssh -t $(SSH_OPTS) $(SSH_USER)@$(CLIENT) \
 		"cd $(CLIENT_DIR) && java -cp 'libs/*' $(JVM_OPENS) \
 		   $(CLIENT_MAIN) \
-		   --peers '$(HTTP_PEERS)' \
+		   --peers '$(CLIENT_PEERS)' \
 		   --mode $(MODE) --pace $(PACE) \
 		   --thread_num $(THREADS) $(OPEN_FLAGS) \
 		   --value_size $(VALUE_SIZE) \

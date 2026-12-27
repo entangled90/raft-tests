@@ -1,7 +1,5 @@
 package io.raftbench.camunda;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
 import io.atomix.cluster.AtomixCluster;
 import io.atomix.cluster.MemberId;
 import io.atomix.cluster.Node;
@@ -22,10 +20,6 @@ import io.camunda.cluster.PhysicalTenantIds;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -34,12 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -50,26 +39,24 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li>An {@link AtomixCluster} for membership and messaging
  *   <li>A {@link RaftPartition} for Raft consensus
- *   <li>An HTTP server for client requests
+ *   <li>An {@link EchoServer} binary TCP endpoint for client requests
  * </ul>
  *
- * <p>The benchmark is an echo service: a client POSTs a payload, the leader
- * appends it to the Raft log, and responds once the entry is committed. The
- * round-trip time therefore measures a full consensus round trip.
+ * <p>The benchmark is an echo service: a client sends a payload, the leader
+ * appends it to the Raft log, and echoes it back once the entry is committed.
+ * The round-trip time therefore measures a full consensus round trip.
  */
-public final class CamundaNode {
+public final class CamundaNode implements EchoServer.Handler {
 
     private final Config config;
     private final MeterRegistry meterRegistry = new SimpleMeterRegistry();
     private final AtomicReference<Role> currentRole = new AtomicReference<>(Role.INACTIVE);
     private final AtomicReference<MemberId> currentLeader = new AtomicReference<>();
-    private final AtomicLong nextPosition = new AtomicLong(1);
 
     private AtomixCluster cluster;
     private RaftPartition partition;
     private RaftPartitionServer partitionServer;
-    private HttpServer httpServer;
-    private ExecutorService appendExecutor;
+    private EchoServer echoServer;
 
     private CamundaNode(final Config config) {
         this.config = config;
@@ -79,8 +66,9 @@ public final class CamundaNode {
         String memberId,
         String host,
         int clusterPort,
-        int httpPort,
+        int clientPort,
         List<String> peers,
+        List<String> clientPeers,
         Path dataDir,
         Duration electionTimeout,
         Duration heartbeatInterval) {}
@@ -95,15 +83,9 @@ public final class CamundaNode {
     private void start() throws Exception {
         Files.createDirectories(config.dataDir());
 
-        appendExecutor = Executors.newSingleThreadExecutor(r -> {
-            final Thread t = new Thread(r, "append-serialize");
-            t.setDaemon(true);
-            return t;
-        });
-
         startCluster();
         startRaftPartition();
-        startHttpServer();
+        startEchoServer();
 
         System.out.println("Node " + config.memberId() + " started: role=" + currentRole.get()
             + " leader=" + currentLeader.get());
@@ -182,9 +164,7 @@ public final class CamundaNode {
                 partitionServer = p.getServer();
                 partitionServer.addRoleChangeListener(this::onRoleChange);
                 partitionServer.getServer().getContext().addLeaderElectionListener(this::onLeaderElected);
-                initializePosition();
-                System.out.println("Raft partition bootstrapped, role=" + partitionServer.getRole()
-                    + " nextPosition=" + nextPosition.get());
+                System.out.println("Raft partition bootstrapped, role=" + partitionServer.getRole());
             })
             .exceptionally(e -> {
                 System.err.println("Failed to bootstrap partition: " + e);
@@ -192,28 +172,6 @@ public final class CamundaNode {
                 return null;
             })
             .join();
-    }
-
-    /**
-     * Reads the last entry from the Raft log to find the highest application
-     * position used so far, then initializes the position counter above it.
-     * The journal requires positions to be strictly monotonically increasing.
-     */
-    private void initializePosition() {
-        long maxPosition = 0;
-        try (final io.atomix.raft.storage.log.RaftLogReader reader = partitionServer.openReader()) {
-            reader.seekToLast();
-            while (reader.hasNext()) {
-                final io.atomix.raft.storage.log.IndexedRaftLogEntry entry = reader.next();
-                if (entry.isApplicationEntry()) {
-                    final var appEntry = entry.getApplicationEntry();
-                    maxPosition = Math.max(maxPosition, appEntry.highestPosition());
-                }
-            }
-        } catch (final Exception e) {
-            // Log might be empty on first startup; that's fine
-        }
-        nextPosition.set(maxPosition + 1);
     }
 
     private void onRoleChange(final Role role, final long term) {
@@ -228,104 +186,59 @@ public final class CamundaNode {
         }
     }
 
-    private void startHttpServer() throws IOException {
-        httpServer = HttpServer.create(
-            new InetSocketAddress(config.host(), config.httpPort()), 0);
-        httpServer.createContext("/echo", this::handleEcho);
-        httpServer.createContext("/health", this::handleHealth);
-        httpServer.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
-        httpServer.start();
-        System.out.println("HTTP server started on port " + config.httpPort());
+    private void startEchoServer() throws IOException {
+        echoServer = new EchoServer(config.host(), config.clientPort(), this);
+        echoServer.start();
+        System.out.println("Echo server started on port " + echoServer.port());
     }
 
-    private void handleHealth(final HttpExchange exchange) throws IOException {
-        final String response = "{\"role\":\"" + currentRole.get()
-            + "\",\"leader\":\"" + currentLeader.get() + "\"}";
-        exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.sendResponseHeaders(200, response.length());
-        try (OutputStream os = exchange.getResponseBody()) {
-            os.write(response.getBytes());
-        }
+    // ----- EchoServer.Handler -----
+
+    @Override
+    public boolean isLeader() {
+        return currentRole.get() == Role.LEADER;
     }
 
-    private void handleEcho(final HttpExchange exchange) throws IOException {
-        if (!exchange.getRequestMethod().equals("POST")) {
-            exchange.sendResponseHeaders(405, -1);
-            exchange.close();
-            return;
+    @Override
+    public String leaderClientAddress() {
+        // If this node is the leader, its own client address.
+        if (isLeader()) {
+            return clientAddressOf(config.memberId());
         }
-
-        if (currentRole.get() != Role.LEADER) {
-            final MemberId leader = currentLeader.get();
-            final String leaderHint = leader != null ? leader.id() : "unknown";
-            respond(exchange, 503, "not leader, try member " + leaderHint);
-            return;
-        }
-
-        final Optional<ZeebeLogAppender> appender = partitionServer.getAppender();
-        if (appender.isEmpty()) {
-            respond(exchange, 503, "leader but no appender available");
-            return;
-        }
-
-        final byte[] payload;
-        try (InputStream is = exchange.getRequestBody()) {
-            payload = is.readAllBytes();
-        }
-
-        // Serialize only the (position-allocate + appendEntry) pair through a
-        // single thread so positions are allocated in submission order -- the
-        // journal requires strictly monotonically increasing positions. The
-        // commit wait happens here on the handler's virtual thread, not on the
-        // executor, so appends pipeline instead of fully serializing.
-        final CompletableFuture<Void> commitFuture = new CompletableFuture<>();
-        appendExecutor.submit(() -> {
-            final long position = nextPosition.getAndIncrement();
-
-            appender.get().appendEntry(
-                position,
-                position,
-                ByteBuffer.wrap(payload),
-                new ZeebeLogAppender.AppendListener() {
-                    @Override
-                    public void onCommit(final long index, final long highestPosition) {
-                        commitFuture.complete(null);
-                    }
-
-                    @Override
-                    public void onCommitError(final long index, final Throwable error) {
-                        commitFuture.completeExceptionally(error);
-                    }
-
-                    @Override
-                    public void onWriteError(final Throwable error) {
-                        commitFuture.completeExceptionally(error);
-                    }
-                });
-        });
-
-        try {
-            commitFuture.get(30, TimeUnit.SECONDS);
-            respond(exchange, 200, payload);
-        } catch (final Exception e) {
-            respond(exchange, 500, e.getMessage() != null ? e.getMessage() : "commit failed");
-        }
-    }
-
-    private void respond(final HttpExchange exchange, final int status, final String body) {
-        respond(exchange, status, body.getBytes());
-    }
-
-    private void respond(final HttpExchange exchange, final int status, final byte[] body) {
-        try {
-            exchange.sendResponseHeaders(status, body.length);
-            try (OutputStream os = exchange.getResponseBody()) {
-                os.write(body);
+        // Otherwise ask the Raft context for the current leader directly, so we
+        // don't depend on a listener that can miss the initial election.
+        if (partitionServer != null) {
+            final var leader = partitionServer.getServer().getContext().getLeader();
+            if (leader != null) {
+                return clientAddressOf(leader.memberId().id());
             }
-        } catch (final IOException e) {
-            System.err.println("Failed to respond: " + e);
         }
+        return null;
     }
+
+    private String clientAddressOf(final String memberId) {
+        try {
+            final int index = Integer.parseInt(memberId);
+            if (index >= 0 && index < config.clientPeers().size()) {
+                return config.clientPeers().get(index);
+            }
+        } catch (final NumberFormatException e) {
+            // fall through
+        }
+        return null;
+    }
+
+    @Override
+    public Optional<ZeebeLogAppender> appender() {
+        return partitionServer != null ? partitionServer.getAppender() : Optional.empty();
+    }
+
+    @Override
+    public String role() {
+        return currentRole.get().name();
+    }
+
+    // ----- lifecycle -----
 
     private void awaitShutdown() throws InterruptedException {
         final CountDownLatch latch = new CountDownLatch(1);
@@ -338,11 +251,8 @@ public final class CamundaNode {
 
     private void stop() {
         System.out.println("Shutting down node " + config.memberId());
-        if (httpServer != null) {
-            httpServer.stop(0);
-        }
-        if (appendExecutor != null) {
-            appendExecutor.shutdown();
+        if (echoServer != null) {
+            echoServer.close();
         }
         if (partition != null) {
             partition.close().join();
@@ -356,8 +266,9 @@ public final class CamundaNode {
         String memberId = "0";
         String host = "localhost";
         int clusterPort = 26502;
-        int httpPort = 8080;
+        int clientPort = 8080;
         List<String> peers = List.of("localhost:26502", "localhost:26503", "localhost:26504");
+        List<String> clientPeers = List.of("localhost:8080", "localhost:8081", "localhost:8082");
         Path dataDir = Path.of("/tmp/camunda-raft");
         Duration electionTimeout = Duration.ofMillis(2500);
         Duration heartbeatInterval = Duration.ofMillis(250);
@@ -367,8 +278,9 @@ public final class CamundaNode {
                 case "--member-id" -> memberId = args[++i];
                 case "--host" -> host = args[++i];
                 case "--cluster-port" -> clusterPort = Integer.parseInt(args[++i]);
-                case "--http-port" -> httpPort = Integer.parseInt(args[++i]);
+                case "--client-port" -> clientPort = Integer.parseInt(args[++i]);
                 case "--peers" -> peers = List.of(args[++i].split(","));
+                case "--client-peers" -> clientPeers = List.of(args[++i].split(","));
                 case "--data-dir" -> dataDir = Path.of(args[++i]);
                 case "--election-timeout-ms" -> electionTimeout =
                     Duration.ofMillis(Long.parseLong(args[++i]));
@@ -377,7 +289,7 @@ public final class CamundaNode {
             }
         }
 
-        return new Config(memberId, host, clusterPort, httpPort, peers, dataDir,
+        return new Config(memberId, host, clusterPort, clientPort, peers, clientPeers, dataDir,
             electionTimeout, heartbeatInterval);
     }
 }

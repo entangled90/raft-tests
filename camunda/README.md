@@ -39,39 +39,60 @@ root README's [Load modes](../README.md#load-modes); the table in
 camunda.
 
 ```sh
-make client RATE=50000            # open loop at a specific rate
-make client MODE=closed           # 100 outstanding requests instead
+make client RATE=50000             # open loop at a specific rate
+make client MODE=closed            # 100 outstanding requests instead
 make client MODE=closed THREADS=32 # override
 ```
 
 ### Ports
 
-Each node uses two ports:
+Each node uses two TCP ports:
 
 - **Cluster port** (default `26502`): AtomixCluster membership (SWIM) and
-  Raft consensus RPCs, over TCP via Netty.
-- **HTTP port** (default `8080`): client-facing echo endpoint. `POST /echo`
-  appends the request body to the Raft log and responds once committed.
-  `GET /health` returns the node's current role.
+  Raft consensus RPCs, over Netty.
+- **Client port** (default `8080`): the binary echo endpoint (see
+  [Protocol](#protocol)). `ECHO` frames are appended to the Raft log and
+  echoed back on commit; `HEALTH` frames return the node's role and the
+  leader's client address.
 
-Both need no security-group changes: the rule that permits all protocols and
-ports between members of the group already covers both node↔node and
-client↔node traffic.
+Both are covered by the security-group rule that already permits all protocols
+and ports between members of the group.
+
+### Protocol
+
+A length-prefixed binary frame over TCP, mirroring Aeron's echo model:
+
+```
+[frameLength:4][correlationId:8][payload:frameLength-8]   (big-endian)
+```
+
+- correlation id `>= 0`: echo request (client→server) / echo response
+  (server→client, same id and payload echoed back on commit)
+- `-1` (`NOT_LEADER`): server→client redirect; payload is the leader's
+  `host:port`
+- `-2` (`HEALTH`): health probe; response payload is `"<ROLE> <leaderHost:port>"`
+
+The correlation id travels in the frame header (not the payload), so the client
+holds each request's send timestamp client-side and matches replies by id —
+no timestamp needs to be echoed. Both sides set `TCP_NODELAY`; without it,
+Nagle + delayed-ACK adds ~40 ms to every small round trip.
 
 ### Load generator behaviour
 
-`src/main/java/io/raftbench/camunda/Loadgen.java` is a small HTTP client using
-the JDK's `HttpClient` with virtual threads (Java 25). HTTP binds each reply
-to its request, so the send timestamp is held in the task that issued the
-request — no server-side echo plumbing needed.
+`src/main/java/io/raftbench/camunda/Loadgen.java` is a binary TCP client modeled
+on the Aeron load generator: a **single pipelined connection** to the leader, a
+reader thread that matches replies to requests by correlation id, and a send
+loop that keeps N requests outstanding (closed) or emits on a fixed schedule
+(open). This is the same shape as Aeron's single-session client, rather than
+one-connection-per-request.
 
-**Leader tracking**: each sending thread starts with the first peer, and on a
-503 ("not leader") response cycles to the next peer until one accepts the
-write. Once a thread finds the leader it stays on it; only a failure or 503
-moves it to the next peer.
+**Leader discovery**: on connect the client sends a `HEALTH` probe; the node
+replies with its role and the leader's client address, and the client reconnects
+to the leader. A `NOT_LEADER` reply or a dropped connection mid-run triggers
+re-discovery.
 
 Reports once a second:
-`Sending Request to Camunda Raft (<peers>) at qps=<X> latency=<Y>`, where
+`Sending Request to Camunda Raft (<leader>) at qps=<X> latency=<Y>`, where
 latency is the mean round trip in microseconds over that second (a rolling
 window, not a cumulative average).
 
@@ -87,47 +108,57 @@ single-process node:
 2. **`RaftPartition`** — the Raft consensus layer, bootstrapped with all
    members as `ACTIVE` voters. Wraps a `RaftPartitionServer` which handles
    storage, protocol, and election configuration internally.
-3. **HTTP server** — JDK built-in `HttpServer` on virtual threads. `POST
-   /echo` reads the request body, appends it to the Raft log via
-   `ZeebeLogAppender`, and responds once the `AppendListener.onCommit`
-   callback fires.
-
-Appends are serialized through a single-threaded executor so that application
-positions (the `lowestPosition`/`highestPosition` passed to `appendEntry`)
-are allocated in the same order as writes. The Zeebe journal requires
-strictly monotonically increasing positions; concurrent allocation from
-multiple HTTP threads would allocate positions out of order and fail with
-`InvalidAsqn`.
+3. **`EchoServer`** — the binary TCP endpoint. Each connection is full-duplex:
+   a reader loop appends incoming frames without waiting for commits (so one
+   connection pipelines many outstanding requests), and a separate writer
+   thread performs all socket writes. Commit callbacks run on the Raft thread
+   and only enqueue to the connection's outgoing queue, so the Raft thread
+   never blocks on socket I/O.
 
 A `NoopSnapshotStore` is passed to the partition — the benchmark never
 triggers snapshots (the log is small and never compacted).
+
+### Do we provide the ASQN? No — it's opted out
+
+`ZeebeLogAppender.appendEntry` takes `lowestPosition`/`highestPosition`, which
+feed the journal's **ASQN** (application sequence number). This is easy to
+conflate with the Raft log index, but they are different:
+
+- The **Raft log index** is the consensus sequence number. The leader computes
+  it on the Raft thread (`getNextIndex()`); it is always enforced.
+- The **ASQN** is a Zeebe-specific application position used for binary-search
+  lookup of records in the log stream. It is *not* the Raft index.
+
+The journal's monotonicity check (`SegmentWriter.verifyAsqnIsIncreasing`)
+skips entries whose ASQN equals `SegmentedJournal.ASQN_IGNORE` (`-1`), and the
+leader's append path passes `lowestPosition` straight through. So this benchmark
+passes `-1` for both positions and opts out entirely — a benchmark echo does not
+need position-based seeks. `appendEntry` dispatches onto the single Raft thread
+via `getThreadContext().execute()`, which serializes appends correctly on its
+own, so no client-side position ordering is required.
 
 ### Non-obvious requirements
 
 1. **JVM module flags.** The Zeebe journal reflects into `java.io` for file
    descriptor lookup (native fs). Without
-   `--add-opens java.base/java.io=ALL-UNNAMED` it falls back to a slower
-   path with a warning. The full set used by the Makefile:
+   `--add-opens java.base/java.io=ALL-UNNAMED` it falls back to a slower path
+   with a warning. Full set used by the Makefile:
    `--add-opens java.base/java.io=ALL-UNNAMED
    --add-opens java.base/java.util.zip=ALL-UNNAMED
    --add-opens java.base/jdk.internal.misc=ALL-UNNAMED`.
 
-2. **EntryValidator must be set.** `RaftPartitionConfig`'s default
-   `EntryValidator` is null, and `LeaderRole.safeAppendEntry` calls it on
-   every append — a null validator crashes the leader with an NPE and forces
-   it to step down. The node sets a `NoopEntryValidator`.
+2. **`EntryValidator` must be set.** `RaftPartitionConfig` defaults it to null,
+   and `LeaderRole.safeAppendEntry` calls it on every append — a null validator
+   crashes the leader with an NPE and forces it to step down. The node sets a
+   `NoopEntryValidator`.
 
-3. **StorageConfig must be set.** `RaftPartitionConfig`'s default
-   `StorageConfig` is null, and `RaftPartitionServer.createRaftStorage`
-   dereferences it during startup — a null config fails with an NPE. The
+3. **`StorageConfig` must be set.** `RaftPartitionConfig` defaults it to null,
+   and `RaftPartitionServer.createRaftStorage` dereferences it at startup. The
    node sets a default `RaftStorageConfig`.
 
-4. **Application positions must be monotonic.** The `lowestPosition` /
-   `highestPosition` arguments to `ZeebeLogAppender.appendEntry` are
-   application-level sequence numbers that the journal requires to be
-   strictly increasing. The node reads the last entry from the log on
-   startup to find the highest position used so far, then allocates new
-   positions from a single-threaded executor to preserve ordering.
+4. **`TCP_NODELAY` on both sides.** Small echo frames over a naive TCP socket
+   incur Nagle + delayed-ACK stalls (~40 ms per round trip). Both the server
+   (on accepted sockets) and the client set `TCP_NODELAY`.
 
 ### Building
 
@@ -149,11 +180,13 @@ Three nodes on one host work unmodified. From the `camunda/` directory:
 
 ```sh
 OPENS="--add-opens java.base/java.io=ALL-UNNAMED --add-opens java.base/java.util.zip=ALL-UNNAMED --add-opens java.base/jdk.internal.misc=ALL-UNNAMED"
+CLUSTER_PEERS='localhost:26502,localhost:26503,localhost:26504'
+CLIENT_PEERS='localhost:8080,localhost:8081,localhost:8082'
 for i in 0 1 2; do
   java -cp 'libs/*' $OPENS \
     io.raftbench.camunda.CamundaNode \
-    --member-id $i --cluster-port $((26502 + i)) --http-port $((8080 + i)) \
-    --peers 'localhost:26502,localhost:26503,localhost:26504' \
+    --member-id $i --cluster-port $((26502 + i)) --client-port $((8080 + i)) \
+    --peers "$CLUSTER_PEERS" --client-peers "$CLIENT_PEERS" \
     --data-dir /tmp/camunda-raft/node$i > /tmp/camunda-raft/node$i.log 2>&1 &
 done
 ```
@@ -163,7 +196,7 @@ Each log should report `Raft partition bootstrapped` and a role change to
 
 ```sh
 java -cp 'libs/*' io.raftbench.camunda.Loadgen \
-  --peers 'localhost:8080,localhost:8081,localhost:8082' \
+  --peers "$CLIENT_PEERS" \
   --mode closed --thread_num 4 --warmup 3 --measure 5
 ```
 
@@ -182,7 +215,7 @@ all products and documented once in the root README's
 | Flag | Target | Default | Effect |
 |---|---|---|---|
 | `CLUSTER_PORT` | `start` | `26502` | AtomixCluster membership + Raft RPC port |
-| `HTTP_PORT` | `start`, `client` | `8080` | Client-facing HTTP port |
+| `CLIENT_PORT` | `start`, `client` | `8080` | Binary echo endpoint port |
 | `VALUE_SIZE` | `client` | `64` | loadgen `--value_size`; payload bytes |
 | `LOG_EACH_REQUEST` | `client` | `false` | set to `true` to pass `--log_each_request` |
 | `JVM_OPTS` | `start` | `-Xms1G -Xmx1G -XX:+AlwaysPreTouch` | node heap |
