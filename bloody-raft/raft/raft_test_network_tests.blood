@@ -201,7 +201,7 @@ priv fn network_send(mut network: TestNetwork, messages: Vec<raft.raftpb.Message
                     LogError.AppendBeforeCommitted { .. } | LogError.CommitOutOfBounds { .. } |
                     LogError.AppliedOutOfBounds { .. } | LogError.ApplyingOutOfBounds { .. } |
                     LogError.ApplyingSizeNotPositive { .. } | LogError.EmptyScan { .. } |
-                    LogError.UnexpectedStorage => false
+                    LogError.UnexpectedStorage | LogError.StorageIo { .. } => false
                     RaftError.Message { .. } | RaftError.ProposalDropped => false
                     raft.tracker.TrackerError.InflightsFull |
                     raft.tracker.TrackerError.UnhandledState { .. } |

@@ -21,6 +21,7 @@ pub enum LogError {
     ApplyingSizeNotPositive { maximum: u64, current: u64, remaining: u64 }
     EmptyScan { lo: u64, hi: u64 }
     UnexpectedStorage
+    StorageIo { error: FileStorageError }
 }
 
 impl std.Show for LogError {
@@ -45,6 +46,7 @@ impl std.Show for LogError {
             .ApplyingSizeNotPositive { maximum, current, remaining } => out.push("applying entry size ($maximum-$current)=$remaining not positive")
             .EmptyScan { lo, hi } => out.push("got 0 entries in [$lo, $hi)")
             .UnexpectedStorage => out.push("unexpected storage error")
+            .StorageIo { error: io_error } => out.push("file storage error: $io_error")
         }
     }
 }
@@ -358,5 +360,6 @@ pub fn log_error_name(error: LogError) -> str {
         .ApplyingSizeNotPositive { .. } => "ApplyingSizeNotPositive"
         .EmptyScan { .. } => "EmptyScan"
         .UnexpectedStorage => "UnexpectedStorage"
+        .StorageIo { .. } => "StorageIo"
     }
 }

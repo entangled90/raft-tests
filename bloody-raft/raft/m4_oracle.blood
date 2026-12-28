@@ -522,7 +522,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         raft.LogError.AppendBeforeCommitted { .. } | raft.LogError.CommitOutOfBounds { .. } |
         raft.LogError.AppliedOutOfBounds { .. } | raft.LogError.ApplyingOutOfBounds { .. } |
         raft.LogError.ApplyingSizeNotPositive { .. } | raft.LogError.EmptyScan { .. } |
-        raft.LogError.UnexpectedStorage => {
+        raft.LogError.UnexpectedStorage | raft.LogError.StorageIo { .. } => {
             std.sys.Stdio.eprintln("blood-m4-oracle: log failure")
             return 1u8
         }

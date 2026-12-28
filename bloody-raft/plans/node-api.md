@@ -55,7 +55,7 @@ with a minimal probe). The final design avoids `wait_any` entirely:
 | `tickc` buffered 128, non-blocking send, drop + warning on full | One unbounded command channel; `Node.tick` never drops | The unified channel is unbounded, so a tick is always queued. Go drops after 128 pending ticks and logs a warning via `Config.Logger`; Blood `Config` has no logger field (documented divergence). |
 | `Ready() <-chan Ready` with the run loop's send arm `case readyc <- rd` | Request/reply: `Ready()` sends a `ReadyCmd { reply: Sink<Ready> }` and blocks on the reply; the run loop answers when a Ready is populated, otherwise stashes the request and answers at the top of a later iteration | Plain `recv` registers receivers only (no send-readiness arms). Observable behavior matches: the app blocks until a Ready is available; `acceptReady` happens when the Ready is delivered; `advancec` arms afterwards (sync mode). |
 | `status chan chan Status` | `StatusCmd { reply: Sink<Status> }` | Same per-caller reply pattern Go itself uses. |
-| Application persists to shared storage pointer (`s.Append(rd.Entries)`) | `Node.persist(...)` command executed by the run loop against the node-owned storage (`raw.raft.raft_log.storage`), acked with `Option<LogError>` | Blood `Storage` is a value type owned by `Raft<S>`; the M7 API notes already establish "persistence must use the storage actually owned by the node". A `StorageWrite` trait (in `node.blood`) exposes `append`/`set_hard_state`/`apply_snapshot` for `MemoryStorage`. Unlike Go (which panics on storage errors), Blood transports the real `LogError` back to the `persist` caller. |
+| Application persists to shared storage pointer (`s.Append(rd.Entries)`) | `Node.persist(hard_state, entries, snapshot, sync)` command executed by the run loop against the node-owned storage (`raw.raft.raft_log.storage`), acked with `Option<LogError>` only after sync succeeds | Blood `Storage` is a value type owned by `Raft<S>`. `StorageWrite` performs pure mutations and returns a `StorageSyncEffect`; the explicit `StorageSync` service executes it. `MemoryStorage` uses `StorageSync.Memory`, while `FileStorage` implements `StorageWrite` and uses `StorageSync.Libc`. Callers pass `Ready.must_sync` as `sync`. Unlike Go (which panics on storage errors), Blood transports the real `LogError`, including `LogError.StorageIo`, back to the `persist` caller. |
 | `context.Context` on `Campaign/Propose/ProposeConfChange/Step/TransferLeadership/ForgetLeader/ReadIndex` | `cancel: Option<std.tasks.CancelToken>` parameter; blocking waits race the operation against `done` and the token | `CancelToken` is Blood's cancellation primitive. Methods without a Go ctx take no token. |
 | `select { case ch <- m: ...; case <-ctx.Done(): ...; case <-n.done: ... }` | `race { send-or-ack arm, done arm, cancel arm }` | `race` cancels and joins siblings on first result — the same semantics as Go's select over a send and two receives. Race arms run as their own tasks (no `?` inside them). |
 | Goroutine `go n.run()` inside `StartNode`/`RestartNode` | Caller spawns `fork { node.run() }` in their `scope` | Blood tasks are lexically scoped and joined at scope exit; a spawned task cannot outlive its spawning frame. |
@@ -106,8 +106,8 @@ API is a library surface Go applications call from their own `main`, so the port
   `close`, `read_index`, `forget_leader`, `report_unreachable`, `report_snapshot`) and print
   canonical transcripts (`ready_canonical` lines, status/debug lines).
 - `pub fn main() -> u8 needs { std.sys.Host }` dispatches on `std.os.args()` and provides
-  `std.tasks.PoolTasks` inside the body (`Tasks` has no default layer; the root must not declare
-  it in `needs`).
+  `std.tasks.PoolTasks` and `StorageSync.Memory` inside the body (`Tasks` has no default layer;
+  the root must not declare it in `needs`). `Node.run` explicitly requires `StorageSync`.
 - `raft/node_oracle_tests.blood` (same namespace, m7 differential-test pattern) calls the priv
   scenario functions on the VM engine and asserts determinism (`first == second`) plus key
   transcript lines.
@@ -134,7 +134,8 @@ API is a library surface Go applications call from their own `main`, so the port
    Bootstrap errors are ignored explicitly (`let _ = raw.bootstrap(peers) ?? {}`), matching Go's
    log-and-continue.
 7. **`r.step` hooks in tests**: replaced by black-box observation (see test mapping below).
-8. **Storage errors**: Go panics; Blood transports the real `LogError` to the `persist` caller
+8. **Storage errors**: Go panics; Blood transports the real `LogError`, including wrapped file
+   failures in `LogError.StorageIo`, to the `persist` caller only after the sync effect finishes,
    and stops the run loop on Ready-population/`accept_ready` failures (Go's `run` returns after
    logging).
 9. **`MsgForgetLeader` on a leader**: a no-op in Go (`raft.go` stepLeader: "noop on leader") and
@@ -170,7 +171,7 @@ API is a library surface Go applications call from their own `main`, so the port
 ## Verification
 
 - Inner loop: `blood test raft/node_tests.blood` — 20/20 passing on the VM engine
-  (`provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test }` hard-pinned per test).
+  (`provide { StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test }` hard-pinned per test).
 - Oracle: `blood run raft.node_oracle.main -- session|start|api` — exit 0, deterministic across
   runs; `blood test raft/node_oracle_tests.blood` — 3/3 on VM.
 - Finish gate: `blood check` ok; `blood lint` exit 0 with zero warnings (only the pre-existing

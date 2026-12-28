@@ -118,7 +118,7 @@ priv fn drive_cluster<N: raft.Network + ?Discard>(node1: raft.Node<raft.MemorySt
     "leader=$leader term=$term election_rounds=$election_rounds replication_rounds=$replication_rounds seen=$seen\n"
 }
 
-priv fn memory_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+priv fn memory_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
     let (node1, node2, node3) = network_nodes()?
     let network = raft.MemoryNetwork.new([3, 1, 2])
     let failed = std.sync.Atomic.new(0u64)
@@ -222,7 +222,7 @@ priv fn tcp_listener_wrapper(listener: std.os.Fd, network: raft.TcpNetwork, id: 
     }
 }
 
-priv fn tcp_scenario() -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+priv fn tcp_scenario() -> str needs { raft.StorageSync, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
     let cluster = tcp_cluster_new()?
     scope {
         let task1 = fork {
@@ -291,7 +291,7 @@ priv fn tcp_scenario() -> str needs { std.sys.Net, std.tasks.Tasks } fails { std
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
-    provide { std.tasks.PoolTasks } {
+    provide { raft.StorageSync.Memory, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() != 1 || (args[0] != "memory" && args[0] != "tcp") {
             std.sys.Stdio.eprintln("usage: blood-network-oracle memory|tcp")

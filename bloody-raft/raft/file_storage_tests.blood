@@ -221,3 +221,107 @@ test "file storage reports empty paths and open syscall errors" {
         }
     }
 }
+
+test "file storage StorageWrite mutations and sync effect persist acknowledged state" {
+    provide { std.os.Libc, raft.StorageSync.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let temporary = std.r#test.TempDir.with_prefix("raft-file-storage-write")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let path = temporary.path()
+        path.push("/raft.state")
+        let storage = FileStorage.open(path)?
+        StorageWrite.write_snapshot(mut storage, raft.raftpb.Snapshot {
+            metadata: .Some(raft.raftpb.SnapshotMetadata {
+                conf_state: .Some(raft.raftpb.ConfState {
+                    voters: [1],
+                    auto_leave: .Some(false),
+                }),
+            }),
+        })?
+        StorageWrite.write_hard_state(mut storage, raft.raftpb.HardState {
+            term: .Some(1),
+            vote: .Some(1),
+            commit: .Some(1),
+        })
+        StorageWrite.append_entries(mut storage, file_storage_test_entries(1, [1]))?
+        let effect = StorageWrite.sync_effect(storage, true)?
+        StorageSync.apply(move effect)?
+
+        let reopened = FileStorage.open(path)?
+        assert reopened.initial_state().0 == .Some(raft.raftpb.HardState {
+            term: .Some(1),
+            vote: .Some(1),
+            commit: .Some(1),
+        })
+        assert reopened.initial_state().1.voters == [1]
+        assert reopened.last_index() == 1
+        assert reopened.term(1)? == 1
+        assert reopened.entries(1, 2, std.u64.MAX)? == file_storage_test_entries(1, [1])
+    }
+}
+
+test "Node persist flushes FileStorage through StorageWrite before acknowledgment" {
+    if std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, raft.StorageSync.Libc, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Poll.Test, std.sys.SystemEnv, std.sys.SystemFs } {
+        let temporary = std.r#test.TempDir.with_prefix("raft-file-storage-node")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let path = temporary.path()
+        path.push("/raft.state")
+        let storage = FileStorage.open(path)?
+        storage.apply_snapshot(raft.raftpb.Snapshot {
+            metadata: .Some(raft.raftpb.SnapshotMetadata {
+                conf_state: .Some(raft.raftpb.ConfState {
+                    voters: [1],
+                    auto_leave: .Some(false),
+                }),
+            }),
+        })?
+        storage.flush(true)?
+        let config = Config<FileStorage> {
+            id: 1,
+            election_tick: 10,
+            heartbeat_tick: 1,
+            storage: .Some(storage),
+            max_size_per_msg: std.u64.MAX,
+            max_inflight_msgs: 256,
+            random_seed: 5489,
+        }
+        let node = restart_node(config)?
+        scope {
+            let task = fork {
+                node.run()
+            }
+            defer {
+                node.stop()
+                task.join_ok()
+                Node.close(move node)
+            }
+            node.campaign(.None)?
+            let expected_hard_state: Option<raft.raftpb.HardState> = .None
+            let replicated: bool = false
+            let saw_must_sync: bool = false
+            let attempts: u64 = 0
+            while attempts < 16 && !replicated {
+                let ready = node.ready_timeout(1_000_000_000)?
+                saw_must_sync = saw_must_sync || ready.must_sync
+                if ready.hard_state is .Some(state) {
+                    expected_hard_state = .Some(state.clone())
+                }
+                let has_entries = !ready.entries.is_empty()
+                let first = if has_entries { ready.entries[0].index ?? 0 } else { 0 }
+                let last = if has_entries { ready.entries[ready.entries.len() - 1].index ?? 0 } else { 0 }
+                node.persist(ready.hard_state.clone(), ready.entries.clone(), ready.snapshot.clone(), ready.must_sync)?
+                node.advance()
+                if has_entries {
+                    let persisted = FileStorage.open(path)?
+                    assert persisted.initial_state().0 == expected_hard_state
+                    assert persisted.last_index() == last
+                    assert persisted.entries(first, last + 1, std.u64.MAX)? == ready.entries
+                    replicated = true
+                }
+                attempts += 1
+            }
+            assert replicated
+            assert saw_must_sync
+        }
+    }
+}

@@ -62,7 +62,7 @@ priv fn poll_ready(node: raft.Node<raft.MemoryStorage>, timeout_ns: u64) -> Opti
 // Persists a Ready's HardState and entries through the Node persist command
 // and advances — the application side of Go's Ready loop.
 priv fn persist_and_advance(node: raft.Node<raft.MemoryStorage>, ready: raft.Ready) -> () needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError } {
-    node.persist(ready.hard_state.clone(), ready.entries.clone(), .None)?
+    node.persist(ready.hard_state.clone(), ready.entries.clone(), .None, ready.must_sync)?
     node.advance()
 }
 
@@ -96,7 +96,7 @@ priv fn status_line(label: str, status: raft.Status) -> str {
 
 // Scenario "session": restart_node, run, campaign, propose, ready_timeout,
 // persist, advance, status, debug_info, tick, stop, close.
-priv fn session_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+priv fn session_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
     let out = "schema=bloody-raft-node-v1\nscenario=session\nseed=5489\n"
     let node = raft.restart_node(config_with_peers([1])?)?
     scope {
@@ -143,7 +143,7 @@ priv fn session_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeErr
 
 // Scenario "start": start_node (RawNode.bootstrap), the bootstrap Ready
 // sequence, propose_conf_change, apply_conf_change, stop, close.
-priv fn start_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+priv fn start_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
     let out = "schema=bloody-raft-node-v1\nscenario=start\nseed=5489\n"
     let node = raft.start_node(config_fresh(), [raft.Peer { id: 1 }])?
     scope {
@@ -197,7 +197,7 @@ priv fn start_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError
 
 // Scenario "api": step (public filter), read_index, ready, report_unreachable,
 // report_snapshot, transfer_leadership, forget_leader, status, debug_info.
-priv fn api_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+priv fn api_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
     let out = "schema=bloody-raft-node-v1\nscenario=api\nseed=5489\n"
     let node = raft.restart_node(config_with_peers([1])?)?
     scope {
@@ -244,7 +244,7 @@ priv fn api_scenario() -> str needs { std.tasks.Tasks } fails { raft.NodeError, 
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
-    provide { std.tasks.PoolTasks } {
+    provide { raft.StorageSync.Memory, std.tasks.PoolTasks } {
         let args = std.os.args()
         let output = if args.len() == 1 && args[0] == "session" {
             session_scenario()?

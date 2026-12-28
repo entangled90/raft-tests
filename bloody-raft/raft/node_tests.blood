@@ -64,6 +64,7 @@ priv fn node_propose_outcome<S: Storage + StorageWrite + std.Portable>(node: Nod
         LogError.ApplyingSizeNotPositive { .. } => "log-error",
         LogError.EmptyScan { .. } => "log-error",
         LogError.UnexpectedStorage => "log-error",
+        LogError.StorageIo { .. } => "file-storage-error",
         RaftError.Message { .. } => "raft-error",
         RaftError.ProposalDropped => "proposal-dropped",
         raft.tracker.TrackerError.InflightsFull => "tracker-error",
@@ -76,7 +77,7 @@ priv fn node_propose_outcome<S: Storage + StorageWrite + std.Portable>(node: Nod
 // Persists the Ready's entries through the node-owned storage, matching the
 // Go tests' s.Append(rd.Entries) on the shared storage pointer.
 priv fn node_persist_entries<S: Storage + StorageWrite + std.Portable>(node: Node<S>, ready: Ready) -> () needs { std.tasks.Tasks } fails { NodeError, LogError } {
-    node.persist(.None, ready.entries.clone(), .None)?
+    node.persist(.None, ready.entries.clone(), .None, ready.must_sync)?
 }
 
 // Drives a single node to leadership through the Node API (bounded attempts).
@@ -97,7 +98,7 @@ priv fn node_campaign_leader<S: Storage + StorageWrite + std.Portable>(node: Nod
 }
 
 test "Node smoke: campaign, ready cycles, propose and commit through the driver" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -136,7 +137,7 @@ test "Node smoke: campaign, ready cycles, propose and commit through the driver"
 }
 
 test "Node.stop is idempotent and Status empties after stop" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -159,7 +160,7 @@ test "Node.stop is idempotent and Status empties after stop" {
 }
 
 test "Node.tick increments election elapsed through the run loop" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -189,7 +190,7 @@ test "Node.tick increments election elapsed through the run loop" {
 // message type lands on; Blood asserts the same table through the extracted
 // node_route helper that Node.step / Node.step_internal use (plans/node-api.md).
 test "NodeStep: message routing table matches Go's propc/recvc split" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         // Proposals route to the proposal path (Go's propc).
         assert node_route(.MsgProp, NONE, true) is .Proposal
         // Local messages from a non-local target are ignored by public Step.
@@ -231,7 +232,7 @@ test "NodeStep: message routing table matches Go's propc/recvc split" {
 // the loop, so the blocked proposal is stashed (no leader) and unblocked by
 // the loop's exit teardown (Stop) or the cancel token (plans/node-api.md).
 test "NodeStepUnblock: Stop and cancel unblock a blocked proposal" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         // Case 1: Stop unblocks with ErrStopped.
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
@@ -306,7 +307,7 @@ test "NodeStepUnblock: Stop and cancel unblock a blocked proposal" {
 // Blood closures cannot be stored in raft fields, so the port asserts the
 // proposal reaches the log through the Ready entries (plans/node-api.md).
 test "NodePropose: proposal reaches the underlying raft via Ready entries" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -343,7 +344,7 @@ test "NodePropose: proposal reaches the underlying raft via Ready entries" {
 // Port of TestNodeProposeConfig: same adaptation as NodePropose — the conf
 // change proposal is asserted through the Ready entries (marshaled V1 data).
 test "NodeProposeConfig: conf change proposal reaches raft with marshaled data" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -385,7 +386,7 @@ test "NodeProposeConfig: conf change proposal reaches raft with marshaled data" 
 // Port of TestBlockProposal: a proposal blocks while the node does not know
 // the leader and unblocks once Campaign makes it leader.
 test "NodeBlockProposal: proposal blocks until a leader is known" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -486,6 +487,10 @@ impl StorageWrite for IgnoreSizeHintMemStorage {
     fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
         MemoryStorage.apply_snapshot(mut storage.inner, snapshot)?
     }
+
+    fn sync_effect(_storage: Self, _sync: bool) -> StorageSyncEffect fails { LogError } {
+        .None
+    }
 }
 
 // Port of TestNodeProposeAddDuplicateNode: two proposes to add the same node
@@ -493,7 +498,7 @@ impl StorageWrite for IgnoreSizeHintMemStorage {
 // ready loop with a ticker; the port drives the same cycle sequentially
 // (plans/node-api.md).
 test "NodeProposeAddDuplicateNode: duplicate add does not affect later add" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -538,7 +543,7 @@ test "NodeProposeAddDuplicateNode: duplicate add does not affect later add" {
 // Blood uses the real drop condition — a leader with a leadership transfer in
 // progress drops proposals with ErrProposalDropped (plans/node-api.md).
 test "NodeProposeWaitDropped: proposal dropped during leadership transfer" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -570,7 +575,7 @@ test "NodeProposeWaitDropped: proposal dropped during leadership transfer" {
 // Port of TestNodeStart: a bootstrapped node emits the expected Ready
 // sequence and accepts and commits proposals.
 test "NodeStart: bootstrapped node emits the expected Ready sequence" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let cc = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }
         let ccdata = raft.raftpb.ConfChange.encode(cc)
         let config = test_config(1, MemoryStorage.new())
@@ -651,7 +656,7 @@ test "NodeStart: bootstrapped node emits the expected Ready sequence" {
 // Port of TestNodeRestart: a restarted node emits exactly one Ready with the
 // committed entries and no HardState change.
 test "NodeRestart: restart emits committed entries without HardState change" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let storage = MemoryStorage.new()
         storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(1) }))
         storage.append([
@@ -685,7 +690,7 @@ test "NodeRestart: restart emits committed entries without HardState change" {
 // Port of TestNodeRestartFromSnapshot: restart from a snapshot emits the
 // post-snapshot committed entries and no HardState change.
 test "NodeRestartFromSnapshot: restart from snapshot emits committed entries" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let storage = MemoryStorage.new()
         storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(3) }))
         storage.apply_snapshot(raft.raftpb.Snapshot {
@@ -722,7 +727,7 @@ test "NodeRestartFromSnapshot: restart from snapshot emits committed entries" {
 // Port of TestNodeAdvance: after Advance following a proposal append, another
 // Ready (the commit) becomes available.
 test "NodeAdvance: Ready available after Advance" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -757,7 +762,7 @@ test "NodeAdvance: Ready available after Advance" {
 // returns a ConfState with the new learner and unchanged voters. Go applies
 // from a background loop scanning rd.Entries; the port drives sequentially.
 test "NodeProposeAddLearnerNode: apply returns new learner state" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         let node = restart_node(config)?
         scope {
@@ -801,7 +806,7 @@ test "NodeProposeAddLearnerNode: apply returns new learner state" {
 // Port of TestCommitPagination: with MaxCommittedSizePerReady 2048, three
 // 1000-byte proposals commit in two batches (2 then 1).
 test "NodeCommitPagination: committed entries paginate by size" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         config.max_committed_size_per_ready = 2048
         let node = restart_node(config)?
@@ -859,7 +864,7 @@ test "NodeCommitPagination: committed entries paginate by size" {
 // with a regressing commit index. Reuses IgnoreSizeHintMemStorage from
 // rawnode_tests.blood (plans/node-api.md).
 test "NodeCommitPaginationAfterRestart: commit index does not regress" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let inner = storage_with_peers([1])?
         inner.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(10) }))
         // Go replaces s.ents with 10 entries indexed 1..10 directly.
@@ -909,7 +914,7 @@ test "NodeCommitPaginationAfterRestart: commit index does not regress" {
 // is forwarded to the new leader without a term attached. Uses the shared
 // TestNetwork helpers from raft_test_network_tests.blood.
 test "NodeReadIndexToOldLeader: read index forwards to the new leader" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let network = network_new([.New, .New, .New], false)?
         // Elect 1 as leader.
         network_send_one(mut network, raft.raftpb.Message {
@@ -994,7 +999,7 @@ test "NodeReadIndexToOldLeader: read index forwards to the new leader" {
 // through a network msgHook; the port uses the InspectAppSizes hook added to
 // the shared TestNetwork (plans/node-api.md).
 test "NodeAppendPagination: MsgApp entries respect MaxSizePerMsg" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         // Go's newNetworkWithConfig applies the config function to every
         // peer; build the 3-node network manually with MaxSizePerMsg 2048.
         let network = TestNetwork { hook: .InspectAppSizes }
@@ -1049,7 +1054,7 @@ test "NodeAppendPagination: MsgApp entries respect MaxSizePerMsg" {
 // writes the application persists MsgStorageAppend entries and steps the
 // carry responses; MsgStorageApply responses gate further applies.
 test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let config = test_config(1, storage_with_peers([1])?)
         config.max_committed_size_per_ready = 2048
         config.async_storage_writes = true
@@ -1068,7 +1073,7 @@ test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
             let rd1 = ready_with_timeout(node)?
             assert rd1.messages.len() == 1
             assert rd1.messages[0].message_type is .Some(.MsgStorageAppend)
-            node.persist(.None, rd1.messages[0].entries.clone(), .None)?
+            node.persist(.None, rd1.messages[0].entries.clone(), .None, rd1.must_sync)?
             for i in 0..rd1.messages[0].responses.len() {
                 node.step(rd1.messages[0].responses[i].clone(), .None)?
             }
@@ -1076,17 +1081,18 @@ test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
             let rd2 = ready_with_timeout(node)?
             assert rd2.messages.len() == 1
             assert rd2.messages[0].message_type is .Some(.MsgStorageAppend)
-            node.persist(.None, rd2.messages[0].entries.clone(), .None)?
+            node.persist(.None, rd2.messages[0].entries.clone(), .None, rd2.must_sync)?
             for i in 0..rd2.messages[0].responses.len() {
                 node.step(rd2.messages[0].responses[i].clone(), .None)?
             }
             // Apply empty entry: one append and one apply message.
             let rd3 = ready_with_timeout(node)?
             assert rd3.messages.len() == 2
+            let must_sync = rd3.must_sync
             for i in 0..rd3.messages.len() {
                 let m = rd3.messages[i]
                 if m.message_type is .Some(.MsgStorageAppend) {
-                    node.persist(.None, m.entries.clone(), .None)?
+                    node.persist(.None, m.entries.clone(), .None, must_sync)?
                     for j in 0..m.responses.len() {
                         node.step(m.responses[j].clone(), .None)?
                     }
@@ -1108,7 +1114,7 @@ test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
             assert rd4.messages.len() == 1
             assert rd4.messages[0].message_type is .Some(.MsgStorageAppend)
             assert rd4.messages[0].entries.len() == 1
-            node.persist(.None, rd4.messages[0].entries.clone(), .None)?
+            node.persist(.None, rd4.messages[0].entries.clone(), .None, rd4.must_sync)?
             for i in 0..rd4.messages[0].responses.len() {
                 node.step(rd4.messages[0].responses[i].clone(), .None)?
             }
@@ -1117,11 +1123,12 @@ test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
             node.propose(blob.clone(), .None)?
             let rd5 = ready_with_timeout(node)?
             assert rd5.messages.len() == 2
+            let must_sync = rd5.must_sync
             let apply_resps: Vec<raft.raftpb.Message> = []
             for i in 0..rd5.messages.len() {
                 let m = rd5.messages[i]
                 if m.message_type is .Some(.MsgStorageAppend) {
-                    node.persist(.None, m.entries.clone(), .None)?
+                    node.persist(.None, m.entries.clone(), .None, must_sync)?
                     for j in 0..m.responses.len() {
                         node.step(m.responses[j].clone(), .None)?
                     }
@@ -1136,10 +1143,11 @@ test "NodeCommitPaginationWithAsyncStorageWrites: async append and apply flow" {
             node.propose(blob.clone(), .None)?
             let rd6 = ready_with_timeout(node)?
             assert rd6.messages.len() == 2
+            let must_sync = rd6.must_sync
             for i in 0..rd6.messages.len() {
                 let m = rd6.messages[i]
                 if m.message_type is .Some(.MsgStorageAppend) {
-                    node.persist(.None, m.entries.clone(), .None)?
+                    node.persist(.None, m.entries.clone(), .None, must_sync)?
                     for j in 0..m.responses.len() {
                         node.step(m.responses[j].clone(), .None)?
                     }

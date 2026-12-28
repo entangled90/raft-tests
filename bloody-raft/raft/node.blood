@@ -29,6 +29,24 @@ pub struct Peer {
     pub context: Vec<u8> = []
 }
 
+pub enum StorageSyncEffect {
+    None
+    File { path: str, bytes: Vec<u8>, sync: bool }
+}
+
+pub service StorageSync default StorageSync.Libc {
+    fn apply(move effect: StorageSyncEffect) -> () fails { LogError }
+}
+
+pub layer StorageSync.Memory: StorageSync {
+    fn apply(move effect: StorageSyncEffect) -> () fails { LogError } {
+        match move effect {
+            .None => {},
+            .File { .. } => fail LogError.UnexpectedStorage,
+        }
+    }
+}
+
 // Write-side storage operations the Node persist command needs. The read-only
 // Storage trait cannot express persistence; Go applications hold a shared
 // storage pointer, while Blood Raft<S> owns its storage value, so the run loop
@@ -37,6 +55,7 @@ pub trait StorageWrite {
     fn append_entries(mut storage: Self, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError }
     fn write_hard_state(mut storage: Self, move state: raft.raftpb.HardState) -> ()
     fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError }
+    fn sync_effect(storage: Self, sync: bool) -> StorageSyncEffect fails { LogError }
 }
 
 impl StorageWrite for MemoryStorage {
@@ -50,6 +69,10 @@ impl StorageWrite for MemoryStorage {
 
     fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
         MemoryStorage.apply_snapshot(mut storage, snapshot)?
+    }
+
+    fn sync_effect(_storage: Self, _sync: bool) -> StorageSyncEffect fails { LogError } {
+        .None
     }
 }
 
@@ -116,6 +139,7 @@ pub struct PersistCmd {
     pub hard_state: Option<raft.raftpb.HardState> = .None
     pub entries: Vec<raft.raftpb.Entry> = []
     pub snapshot: Option<raft.raftpb.Snapshot> = .None
+    pub sync: bool = false
     pub ack: std.sync.Sink<Option<LogError>>
 }
 
@@ -243,6 +267,7 @@ priv fn node_step_result<S: Storage>(mut raw: RawNode<S>, move message: raft.raf
         LogError.ApplyingSizeNotPositive { maximum, current, remaining } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.ApplyingSizeNotPositive { maximum, current, remaining } } }
         LogError.EmptyScan { lo, hi } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.EmptyScan { lo, hi } } }
         LogError.UnexpectedStorage => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.UnexpectedStorage } }
+        LogError.StorageIo { error } => NodeStepResult.Failed { error: NodeStepError.Log { error: LogError.StorageIo { error } } }
         RaftError.Message { message: msg } => NodeStepResult.Failed { error: NodeStepError.Raft { error: RaftError.Message { message: msg } } }
         RaftError.ProposalDropped => NodeStepResult.Failed { error: NodeStepError.Raft { error: RaftError.ProposalDropped } }
         raft.tracker.TrackerError.InflightsFull => NodeStepResult.Failed { error: NodeStepError.Tracker { error: raft.tracker.TrackerError.InflightsFull } }
@@ -931,7 +956,7 @@ priv enum PersistWait {
 // persist applies application persistence (HardState, entries, snapshot) to
 // the storage owned by the node — the Blood mapping of Go's shared storage
 // pointer (plans/node-api.md).
-pub fn Node.persist<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move hard_state: Option<raft.raftpb.HardState>, move entries: Vec<raft.raftpb.Entry>, move snapshot: Option<raft.raftpb.Snapshot>) -> () needs { std.tasks.Tasks } fails { NodeError, LogError } {
+pub fn Node.persist<S: Storage + StorageWrite + std.Portable>(node: Node<S>, move hard_state: Option<raft.raftpb.HardState>, move entries: Vec<raft.raftpb.Entry>, move snapshot: Option<raft.raftpb.Snapshot>, sync: bool) -> () needs { std.tasks.Tasks } fails { NodeError, LogError } {
     let ack = std.sync.Channel.new<Option<LogError>>(1)
     defer std.sync.Channel.release(move ack)
     let ack_tx = ack.sink()
@@ -941,7 +966,7 @@ pub fn Node.persist<S: Storage + StorageWrite + std.Portable>(node: Node<S>, mov
     defer std.sync.Receiver.release(move done_rx)
     let tx = node.cmdc.ch.sink()
     defer std.sync.Sink.release(move tx)
-    let send = tx.try_send(NodeCmd.Persist { cmd: PersistCmd { hard_state, entries, snapshot, ack: ack_tx } })
+    let send = tx.try_send(NodeCmd.Persist { cmd: PersistCmd { hard_state, entries, snapshot, sync, ack: ack_tx } })
     match move send {
         .Ok(()) => {},
         .Err(.Closed { item }) => {
@@ -1005,7 +1030,7 @@ pub fn Node.stop<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () 
 // loop blocks in a plain recv: Blood's VM engine crashes when a fiber parked
 // in std.sync.wait_any shares the scheduler with timer waits, so wait_any is
 // not used (plans/node-api.md).
-pub fn Node.run<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () {
+pub fn Node.run<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () needs { StorageSync } {
     let raw_rx = node.raw_slot.ch.with_receiver { r => r.share() }
     defer std.sync.Receiver.release(move raw_rx)
     let taken: Option<RawNode<S>> = try {
@@ -1018,7 +1043,7 @@ pub fn Node.run<S: Storage + StorageWrite + std.Portable>(node: Node<S>) -> () {
     }
 }
 
-priv fn node_run_loop<S: Storage + StorageWrite + std.Portable>(node: Node<S>, mut raw: RawNode<S>) -> () {
+priv fn node_run_loop<S: Storage + StorageWrite + std.Portable>(node: Node<S>, mut raw: RawNode<S>) -> () needs { StorageSync } {
     let cmd_rx = node.cmdc.ch.with_receiver { r => r.share() }
     defer std.sync.Receiver.release(move cmd_rx)
     let done_tx = node.done.ch.sink()
@@ -1274,7 +1299,7 @@ priv fn node_run_loop<S: Storage + StorageWrite + std.Portable>(node: Node<S>, m
                     }
                     .Persist { cmd: c } => {
                         match move c {
-                            PersistCmd { hard_state, entries, snapshot, ack } => {
+                            PersistCmd { hard_state, entries, snapshot, sync, ack } => {
                                 // Both failing writes raise LogError only, so
                                 // the real error is transported back to the
                                 // persist caller (Go panics on storage errors;
@@ -1289,7 +1314,8 @@ priv fn node_run_loop<S: Storage + StorageWrite + std.Portable>(node: Node<S>, m
                                     if !entries.is_empty() {
                                         StorageWrite.append_entries(mut raw.raft.raft_log.storage, entries)?
                                     }
-                                    ()
+                                    let effect = StorageWrite.sync_effect(raw.raft.raft_log.storage, sync)?
+                                    StorageSync.apply(move effect)?
                                 }
                                 let result: Option<LogError> = match move persist_result {
                                     .Ok(_) => .None,

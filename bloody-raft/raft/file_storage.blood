@@ -354,19 +354,18 @@ pub fn FileStorage.canonical(storage: FileStorage) -> str {
     memory_storage_canonical(storage.memory)
 }
 
-pub fn FileStorage.flush(storage: FileStorage, sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
-    let bytes = encode_file_storage(storage.memory)?
-    let temporary = storage.path.clone()
+priv fn execute_file_sync(path: str, bytes: [u8], sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
+    let temporary = path.clone()
     temporary.push(".tmp")
     errdefer std.os.unlink_quiet(temporary)
-    write_file_descriptor(temporary, bytes.view_of(), sync)?
+    write_file_descriptor(temporary, bytes, sync)?
     try {
-        std.os.rename(temporary, storage.path)?
+        std.os.rename(temporary, path)?
     } catch {
         error => fail file_io_error(.Rename, error),
     }
     if sync {
-        let parent = std.path.parent(storage.path) ?? ""
+        let parent = std.path.parent(path) ?? ""
         let directory = if parent.is_empty() { "." } else { parent }
         try {
             std.os.sync_dir(directory)?
@@ -374,6 +373,11 @@ pub fn FileStorage.flush(storage: FileStorage, sync: bool) -> () needs { std.os.
             error => fail file_io_error(.SyncDirectory, error),
         }
     }
+}
+
+pub fn FileStorage.flush(storage: FileStorage, sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
+    let bytes = encode_file_storage(storage.memory)?
+    execute_file_sync(storage.path, bytes.view_of(), sync)?
 }
 
 pub fn FileStorage.initial_state(mut storage: FileStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) {
@@ -460,5 +464,43 @@ impl Storage for FileStorage {
 
     fn snapshot(mut storage: FileStorage) -> raft.raftpb.Snapshot fails { LogError } {
         FileStorage.snapshot(mut storage)
+    }
+}
+
+impl StorageWrite for FileStorage {
+    fn append_entries(mut storage: Self, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+        FileStorage.append(mut storage, entries)?
+    }
+
+    fn write_hard_state(mut storage: Self, move state: raft.raftpb.HardState) -> () {
+        FileStorage.set_hard_state(mut storage, .Some(state))
+    }
+
+    fn write_snapshot(mut storage: Self, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+        FileStorage.apply_snapshot(mut storage, snapshot)?
+    }
+
+    fn sync_effect(storage: Self, sync: bool) -> StorageSyncEffect fails { LogError } {
+        let bytes: Vec<u8> = try {
+            encode_file_storage(storage.memory)?
+        } catch {
+            error => fail LogError.StorageIo { error },
+        }
+        .File { path: storage.path.clone(), bytes, sync }
+    }
+}
+
+pub layer StorageSync.Libc: StorageSync needs { std.os.Libc } {
+    fn apply(move effect: StorageSyncEffect) -> () fails { LogError } {
+        match move effect {
+            .None => {},
+            .File { path, bytes, sync } => {
+                try {
+                    execute_file_sync(path, bytes.view_of(), sync)?
+                } catch {
+                    error => fail LogError.StorageIo { error },
+                }
+            },
+        }
     }
 }

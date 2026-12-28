@@ -6,7 +6,7 @@ namespace raft.node_oracle
 // the same-namespace pattern m7_differential_tests.blood established.
 
 test "node oracle session scenario is deterministic and drives the Node API" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let first = session_scenario()?
         let second = session_scenario()?
         assert first == second
@@ -19,7 +19,7 @@ test "node oracle session scenario is deterministic and drives the Node API" {
 }
 
 test "node oracle start scenario bootstraps and applies a conf change" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let first = start_scenario()?
         let second = start_scenario()?
         assert first == second
@@ -32,7 +32,7 @@ test "node oracle start scenario bootstraps and applies a conf change" {
 }
 
 test "node oracle api scenario exercises step, read index, reports and forget leader" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let first = api_scenario()?
         let second = api_scenario()?
         assert first == second

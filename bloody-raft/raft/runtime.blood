@@ -50,7 +50,7 @@ pub fn poll_node<S: Storage + StorageWrite + std.Portable, N: Network + ?Discard
             let term = if ready.hard_state is .Some(state) { state.term ?? 0 } else { 0 }
             let committed = ready.committed_entries.clone()
             let sent = ready.messages.len()
-            node.persist(ready.hard_state.clone(), ready.entries.clone(), ready.snapshot.clone())?
+            node.persist(ready.hard_state.clone(), ready.entries.clone(), ready.snapshot.clone(), ready.must_sync)?
             let outgoing = ready.messages.clone()
             for message in move outgoing {
                 let to = message.to_id ?? NONE

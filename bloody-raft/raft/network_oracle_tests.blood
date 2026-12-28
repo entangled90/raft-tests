@@ -1,7 +1,7 @@
 namespace raft.network_oracle
 
 test "network oracle memory cluster elects and replicates deterministically" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
         let first = memory_scenario()?
         let second = memory_scenario()?
         assert first == second
@@ -11,7 +11,7 @@ test "network oracle memory cluster elects and replicates deterministically" {
 
 test "network oracle TCP cluster elects and replicates over loopback" {
     if std.perf.steps() != 0u64 { return }
-    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { raft.StorageSync.Memory, std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let output = tcp_scenario()?
         assert output.contains("leader=1")
         assert output.contains("term=1")
