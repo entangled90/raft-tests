@@ -1,0 +1,156 @@
+namespace raft
+
+priv fn transport_test_message(index: u64) -> raft.raftpb.Message {
+    raft.raftpb.Message {
+        message_type: .Some(.MsgApp),
+        to_id: .Some(2),
+        from_id: .Some(1),
+        term: .Some(3),
+        log_term: .Some(2),
+        index: .Some(index),
+        entries: [raft.raftpb.Entry {
+            entry_type: .Some(.EntryNormal),
+            term: .Some(2),
+            index: .Some(index),
+            data: .Some(std.bytes.of_str("foo")),
+        }],
+        commit: .Some(index),
+        context: .Some(std.bytes.of_str("ctx")),
+        responses: [raft.raftpb.Message {
+            message_type: .Some(.MsgAppResp),
+            to_id: .Some(1),
+            from_id: .Some(2),
+            term: .Some(3),
+            index: .Some(index),
+        }],
+    }
+}
+
+test "transport frame proto2 round trip" {
+    let message = transport_test_message(7)
+    let frame = encode_frame(message)?
+    assert frame.len() == raft.raftpb.Message.encode(message).len() + 4
+    assert decode_frame(frame.view_of())? == message
+}
+
+test "transport decoder accepts one-byte fragmentation" {
+    let message = transport_test_message(8)
+    let frame = encode_frame(message)?
+    let decoder = FrameDecoder.new()
+    let messages: Vec<raft.raftpb.Message> = []
+    for i in 0..frame.len() {
+        let part = decoder.push(frame.view_span(std.bytes.Span { off: i.to_u32(), len: 1 }))?
+        messages.append_cloned(part)
+    }
+    assert messages == [message]
+    assert decoder.buffered_len() == 0
+}
+
+test "transport decoder accepts coalesced frames and retains partial input" {
+    let first = transport_test_message(9)
+    let second = transport_test_message(10)
+    let first_frame = encode_frame(first)?
+    let second_frame = encode_frame(second)?
+    let joined = first_frame.clone()
+    joined.push_bytes(second_frame.view_of())
+    let decoder = FrameDecoder.new()
+    let split = first_frame.len() + 2
+    let messages = decoder.push(joined.view_span(std.bytes.Span { off: 0, len: split.to_u32() }))?
+    assert messages == [first]
+    assert decoder.buffered_len() == split - first_frame.len()
+    let rest = decoder.push(joined.view_span(std.bytes.Span { off: split.to_u32(), len: (joined.len() - split).to_u32() }))?
+    assert rest == [second]
+    assert decoder.buffered_len() == 0
+}
+
+test "transport rejects empty and oversized frames" {
+    let empty: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame([0, 0, 0, 0])?)
+    } catch {
+        error => .Err(error),
+    }
+    assert empty is .Err(.EmptyFrame)
+    let oversized: std.Result<(), TransportError> = try {
+        validate_frame_size(MAX_FRAME_BYTES + 1)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+    match oversized {
+        .Err(.FrameTooLarge { size, maximum }) => {
+            assert size == MAX_FRAME_BYTES + 1
+            assert maximum == MAX_FRAME_BYTES
+        },
+        _ => assert false,
+    }
+}
+
+test "transport rejects truncated and trailing frames" {
+    let truncated_header: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame([0, 0])?)
+    } catch {
+        error => .Err(error),
+    }
+    match truncated_header {
+        .Err(.UnexpectedEof { needed, read }) => {
+            assert needed == 4
+            assert read == 2
+        },
+        _ => assert false,
+    }
+    let frame = encode_frame(transport_test_message(11))?
+    let truncated: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame(frame.view_span(std.bytes.Span { off: 0, len: (frame.len() - 1).to_u32() }))?)
+    } catch {
+        error => .Err(error),
+    }
+    match truncated {
+        .Err(.UnexpectedEof { needed, read }) => {
+            assert needed == frame.len()
+            assert read == frame.len() - 1
+        },
+        _ => assert false,
+    }
+    frame.push_byte(0)
+    let trailing: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame(frame.view_of())?)
+    } catch {
+        error => .Err(error),
+    }
+    match trailing {
+        .Err(.TrailingBytes { remaining }) => assert remaining == 1,
+        _ => assert false,
+    }
+}
+
+test "transport rejects missing message types and malformed protobuf" {
+    let payload = raft.raftpb.Message.encode(raft.raftpb.Message { to_id: .Some(1) })
+    let frame = Vec.with_capacity<u8>(payload.len() + 4)
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_bytes(payload.view_of())
+    let missing: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame(frame.view_of())?)
+    } catch {
+        error => .Err(error),
+    }
+    assert missing is .Err(.MissingMessageType)
+    let malformed: std.Result<raft.raftpb.Message, TransportError> = try {
+        .Ok(decode_frame([0, 0, 0, 1, 0xff])?)
+    } catch {
+        error => .Err(error),
+    }
+    assert malformed is .Err(.InvalidMessage { .. })
+}
+
+test "transport loopback TCP round trip uses an ephemeral port" {
+    provide { std.sys.Net.Live } {
+        let listener = tcp_listen_loopback(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = tcp_local_port(listener)?
+        assert port != 0
+        let message = transport_test_message(12)
+        tcp_send(port, message, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        let received = tcp_receive(listener)?
+        assert received == message
+    }
+}

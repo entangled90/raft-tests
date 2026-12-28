@@ -1,0 +1,63 @@
+namespace raft
+
+pub struct RuntimePoll {
+    pub ready: bool,
+    pub leader: u64,
+    pub term: u64,
+    pub sent: u64,
+    pub committed: Vec<raft.raftpb.Entry>,
+}
+
+pub fn RuntimePoll.into_committed(move poll: RuntimePoll) -> Vec<raft.raftpb.Entry> {
+    let RuntimePoll { committed, .. } = move poll
+    committed
+}
+
+priv fn runtime_no_ready() -> RuntimePoll {
+    RuntimePoll { ready: false, leader: 0, term: 0, sent: 0, committed: [] }
+}
+
+priv fn runtime_ready_or_none<S: Storage + StorageWrite + std.Portable>(node: Node<S>, timeout_ns: u64) -> Option<Ready> needs { std.tasks.Tasks } {
+    let result: std.Result<Ready, NodeError> = try {
+        node.ready_timeout(timeout_ns)?
+    }
+    match move result {
+        .Ok(ready) => .Some(ready),
+        .Err(_) => .None,
+    }
+}
+
+pub fn poll_node<S: Storage + StorageWrite + std.Portable, N: Network + ?Discard>(node: Node<S>, network: N, id: u64, tick: bool, timeout_ns: u64) -> RuntimePoll needs { std.tasks.Tasks } fails { NodeError, LogError, RaftError, raft.tracker.TrackerError, TransportError } {
+    if tick {
+        node.tick()
+    }
+    let drained: u64 = 0
+    while drained < 64 {
+        let next = network.try_receive(id)?
+        match move next {
+            .None => break,
+            .Some(message) => {
+                node.step(move message, .None)?
+                drained += 1
+            },
+        }
+    }
+    let ready = runtime_ready_or_none(node, timeout_ns)
+    match move ready {
+        .None => runtime_no_ready(),
+        .Some(ready) => {
+            let leader = if ready.soft_state is .Some(state) { state.lead } else { 0 }
+            let term = if ready.hard_state is .Some(state) { state.term ?? 0 } else { 0 }
+            let committed = ready.committed_entries.clone()
+            let sent = ready.messages.len()
+            node.persist(ready.hard_state.clone(), ready.entries.clone(), ready.snapshot.clone())?
+            let outgoing = ready.messages.clone()
+            for message in move outgoing {
+                let to = message.to_id ?? NONE
+                network.send(to, move message)?
+            }
+            node.advance()
+            RuntimePoll { ready: true, leader, term, sent, committed }
+        },
+    }
+}
