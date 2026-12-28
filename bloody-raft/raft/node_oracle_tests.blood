@@ -1,0 +1,48 @@
+namespace raft.node_oracle
+
+// Determinism and content tests for the Node oracle scenarios
+// (raft/node_oracle.blood). They run on the VM fiber engine like
+// raft/node_tests.blood and call the priv scenario functions directly —
+// the same-namespace pattern m7_differential_tests.blood established.
+
+test "node oracle session scenario is deterministic and drives the Node API" {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let first = session_scenario()?
+        let second = session_scenario()?
+        assert first == second
+        assert first.starts_with("schema=bloody-raft-node-v1\nscenario=session\nseed=5489\n")
+        assert first.contains("status label=leader id=1 lead=1 state=2 term=1 applied=0\n")
+        assert first.contains("committed=2\n")
+        assert first.contains("debug election=3 heartbeat=0 lead=1 term=1 state=2 applied=2\n")
+        assert first.contains("status label=final id=1 lead=1 state=2 term=1 applied=2\n")
+    }
+}
+
+test "node oracle start scenario bootstraps and applies a conf change" {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let first = start_scenario()?
+        let second = start_scenario()?
+        assert first == second
+        assert first.starts_with("schema=bloody-raft-node-v1\nscenario=start\nseed=5489\n")
+        assert first.contains("ready label=bootstrap ")
+        assert first.contains("conf-applied voters=1 learners=1\n")
+        assert first.contains("conf-applied=true\n")
+        assert first.contains("status label=final id=1 lead=1 state=2 term=2 applied=3\n")
+    }
+}
+
+test "node oracle api scenario exercises step, read index, reports and forget leader" {
+    provide { raft.StorageSync.Memory, std.tasks.Tasks.Deterministic, std.sys.Poll.Test } {
+        let first = api_scenario()?
+        let second = api_scenario()?
+        assert first == second
+        assert first.starts_with("schema=bloody-raft-node-v1\nscenario=api\nseed=5489\n")
+        assert first.contains("step-local-ignored=true\n")
+        assert first.contains("read-states=1\n")
+        assert first.contains("read-states=[1:726561642d637478]")
+        assert first.contains("reports-sent=true\n")
+        // MsgForgetLeader is a no-op on a leader in Go too (raft.go
+        // stepLeader), so the lead survives the call.
+        assert first.contains("status label=forget-leader-noop id=1 lead=1")
+    }
+}

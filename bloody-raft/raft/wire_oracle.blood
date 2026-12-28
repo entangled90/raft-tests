@@ -1,0 +1,277 @@
+namespace raft.wire_oracle
+
+@derive(Copy, Eq)
+pub enum WireOracleError {
+    UnknownCase
+    UnknownKind
+    Usage
+}
+
+pub enum WireMessage {
+    Entry(raft.raftpb.Entry)
+    SnapshotMetadata(raft.raftpb.SnapshotMetadata)
+    Snapshot(raft.raftpb.Snapshot)
+    Message(raft.raftpb.Message)
+    HardState(raft.raftpb.HardState)
+    ConfState(raft.raftpb.ConfState)
+    ConfChange(raft.raftpb.ConfChange)
+    ConfChangeSingle(raft.raftpb.ConfChangeSingle)
+    ConfChangeV2(raft.raftpb.ConfChangeV2)
+}
+
+priv fn case_message(name: str) -> WireMessage fails { WireOracleError } {
+    match name {
+        "entry-empty" => .Entry(raft.raftpb.Entry {}),
+        "entry-presence" => .Entry(raft.raftpb.Entry {
+            term: .Some(0),
+            index: .Some(0),
+            entry_type: .Some(.EntryNormal),
+            data: .Some([]),
+        }),
+        "entry-full" => .Entry(raft.raftpb.Entry {
+            term: .Some(300),
+            index: .Some(42),
+            entry_type: .Some(.EntryConfChangeV2),
+            data: .Some([0, 1, 255]),
+        }),
+        "snapshot-metadata-empty" => .SnapshotMetadata(raft.raftpb.SnapshotMetadata {}),
+        "snapshot-metadata-presence" => .SnapshotMetadata(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState {}),
+            index: .Some(0),
+            term: .Some(0),
+        }),
+        "snapshot-metadata-full" => .SnapshotMetadata(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2], auto_leave: .Some(false) }),
+            index: .Some(0),
+            term: .Some(7),
+        }),
+        "snapshot-empty" => .Snapshot(raft.raftpb.Snapshot {}),
+        "snapshot-presence" => .Snapshot(raft.raftpb.Snapshot {
+            data: .Some([]),
+            metadata: .Some(raft.raftpb.SnapshotMetadata {}),
+        }),
+        "snapshot-full" => .Snapshot(raft.raftpb.Snapshot {
+            data: .Some([0, 255]),
+            metadata: .Some(raft.raftpb.SnapshotMetadata {
+                conf_state: .Some(raft.raftpb.ConfState { voters: [3, 4], auto_leave: .Some(true) }),
+                index: .Some(11),
+                term: .Some(8),
+            }),
+        }),
+        "message-empty" => .Message(raft.raftpb.Message {}),
+        "message-presence" => .Message(raft.raftpb.Message {
+            message_type: .Some(.MsgHup),
+            to_id: .Some(0),
+            from_id: .Some(0),
+            term: .Some(0),
+            log_term: .Some(0),
+            index: .Some(0),
+            entries: [],
+            commit: .Some(0),
+            vote: .Some(0),
+            snapshot: .Some(raft.raftpb.Snapshot {}),
+            reject: .Some(false),
+            reject_hint: .Some(0),
+            context: .Some([]),
+            responses: [],
+        }),
+        "message-full" => .Message(raft.raftpb.Message {
+            message_type: .Some(.MsgStorageAppend),
+            to_id: .Some(2),
+            from_id: .Some(1),
+            term: .Some(8),
+            log_term: .Some(7),
+            index: .Some(9),
+            entries: [
+                raft.raftpb.Entry {
+                    term: .Some(300),
+                    index: .Some(42),
+                    entry_type: .Some(.EntryConfChangeV2),
+                    data: .Some([0, 1, 255]),
+                },
+                raft.raftpb.Entry {
+                    term: .Some(0),
+                    index: .Some(0),
+                    entry_type: .Some(.EntryNormal),
+                    data: .Some([]),
+                },
+            ],
+            commit: .Some(10),
+            vote: .Some(1),
+            snapshot: .Some(raft.raftpb.Snapshot {
+                data: .Some([0, 255]),
+                metadata: .Some(raft.raftpb.SnapshotMetadata {
+                    conf_state: .Some(raft.raftpb.ConfState { voters: [3, 4], auto_leave: .Some(true) }),
+                    index: .Some(11),
+                    term: .Some(8),
+                }),
+            }),
+            reject: .Some(true),
+            reject_hint: .Some(11),
+            context: .Some([9, 8]),
+            responses: [raft.raftpb.Message {
+                message_type: .Some(.MsgStorageAppendResp),
+                to_id: .Some(1),
+                from_id: .Some(2),
+                term: .Some(8),
+                index: .Some(9),
+                responses: [raft.raftpb.Message {
+                    message_type: .Some(.MsgStorageApplyResp),
+                    to_id: .Some(3),
+                }],
+            }],
+        }),
+        "hard-state-empty" => .HardState(raft.raftpb.HardState {}),
+        "hard-state-presence" => .HardState(raft.raftpb.HardState {
+            term: .Some(0),
+            vote: .Some(0),
+            commit: .Some(0),
+        }),
+        "hard-state-full" => .HardState(raft.raftpb.HardState {
+            term: .Some(8),
+            vote: .Some(2),
+            commit: .Some(9),
+        }),
+        "conf-state-empty" => .ConfState(raft.raftpb.ConfState {}),
+        "conf-state-presence" => .ConfState(raft.raftpb.ConfState {
+            voters: [],
+            learners: [],
+            voters_outgoing: [],
+            learners_next: [],
+            auto_leave: .Some(false),
+        }),
+        "conf-state-full" => .ConfState(raft.raftpb.ConfState {
+            voters: [0, 1, 300],
+            learners: [2, 3],
+            voters_outgoing: [4],
+            learners_next: [5, 6],
+            auto_leave: .Some(true),
+        }),
+        "conf-change-empty" => .ConfChange(raft.raftpb.ConfChange {}),
+        "conf-change-presence" => .ConfChange(raft.raftpb.ConfChange {
+            change_type: .Some(.ConfChangeAddNode),
+            node_id: .Some(0),
+            context: .Some([]),
+            id: .Some(0),
+        }),
+        "conf-change-full" => .ConfChange(raft.raftpb.ConfChange {
+            change_type: .Some(.ConfChangeAddLearnerNode),
+            node_id: .Some(7),
+            context: .Some([1, 2]),
+            id: .Some(99),
+        }),
+        "conf-change-single-empty" => .ConfChangeSingle(raft.raftpb.ConfChangeSingle {}),
+        "conf-change-single-presence" => .ConfChangeSingle(raft.raftpb.ConfChangeSingle {
+            change_type: .Some(.ConfChangeAddNode),
+            node_id: .Some(0),
+        }),
+        "conf-change-single-full" => .ConfChangeSingle(raft.raftpb.ConfChangeSingle {
+            change_type: .Some(.ConfChangeUpdateNode),
+            node_id: .Some(8),
+        }),
+        "conf-change-v2-empty" => .ConfChangeV2(raft.raftpb.ConfChangeV2 {}),
+        "conf-change-v2-presence" => .ConfChangeV2(raft.raftpb.ConfChangeV2 {
+            transition: .Some(.ConfChangeTransitionAuto),
+            changes: [],
+            context: .Some([]),
+        }),
+        "conf-change-v2-full" => .ConfChangeV2(raft.raftpb.ConfChangeV2 {
+            transition: .Some(.ConfChangeTransitionJointImplicit),
+            changes: [
+                raft.raftpb.ConfChangeSingle {
+                    change_type: .Some(.ConfChangeUpdateNode),
+                    node_id: .Some(8),
+                },
+                raft.raftpb.ConfChangeSingle {
+                    change_type: .Some(.ConfChangeAddNode),
+                    node_id: .Some(0),
+                },
+            ],
+            context: .Some([3, 4]),
+        }),
+        _ => fail .UnknownCase,
+    }
+}
+
+priv fn encode_message(msg: WireMessage) -> Vec<u8> {
+    match msg {
+        .Entry(value) => raft.raftpb.Entry.encode(value),
+        .SnapshotMetadata(value) => raft.raftpb.SnapshotMetadata.encode(value),
+        .Snapshot(value) => raft.raftpb.Snapshot.encode(value),
+        .Message(value) => raft.raftpb.Message.encode(value),
+        .HardState(value) => raft.raftpb.HardState.encode(value),
+        .ConfState(value) => raft.raftpb.ConfState.encode(value),
+        .ConfChange(value) => raft.raftpb.ConfChange.encode(value),
+        .ConfChangeSingle(value) => raft.raftpb.ConfChangeSingle.encode(value),
+        .ConfChangeV2(value) => raft.raftpb.ConfChangeV2.encode(value),
+    }
+}
+
+pub fn encode_case(name: str) -> Vec<u8> fails { WireOracleError } {
+    encode_message(case_message(name)?)
+}
+
+priv fn decode_message(kind: str, data: [u8]) -> WireMessage fails { WireOracleError, proto.Error } {
+    let opts = proto.Options.standard()
+    match kind {
+        "Entry" => .Entry(raft.raftpb.Entry.decode(data, opts)?),
+        "SnapshotMetadata" => .SnapshotMetadata(raft.raftpb.SnapshotMetadata.decode(data, opts)?),
+        "Snapshot" => .Snapshot(raft.raftpb.Snapshot.decode(data, opts)?),
+        "Message" => .Message(raft.raftpb.Message.decode(data, opts)?),
+        "HardState" => .HardState(raft.raftpb.HardState.decode(data, opts)?),
+        "ConfState" => .ConfState(raft.raftpb.ConfState.decode(data, opts)?),
+        "ConfChange" => .ConfChange(raft.raftpb.ConfChange.decode(data, opts)?),
+        "ConfChangeSingle" => .ConfChangeSingle(raft.raftpb.ConfChangeSingle.decode(data, opts)?),
+        "ConfChangeV2" => .ConfChangeV2(raft.raftpb.ConfChangeV2.decode(data, opts)?),
+        _ => fail .UnknownKind,
+    }
+}
+
+pub fn roundtrip(kind: str, data: [u8]) -> Vec<u8> fails { WireOracleError, proto.Error } {
+    encode_message(decode_message(kind, data)?)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let output: Vec<u8> = try {
+        if args.len() == 2 && args[0] == "encode" {
+            encode_case(args[1].clone())?
+        } else if args.len() == 3 && args[0] == "roundtrip" {
+            let data = std.text.from_hex(args[2].clone())?
+            roundtrip(args[1].clone(), data)?
+        } else {
+            fail WireOracleError.Usage
+        }
+    } catch {
+        WireOracleError.UnknownCase => {
+            std.sys.Stdio.eprintln("wire-oracle: unknown case")
+            return 1u8
+        }
+        WireOracleError.UnknownKind => {
+            std.sys.Stdio.eprintln("wire-oracle: unknown message kind")
+            return 1u8
+        }
+        WireOracleError.Usage => {
+            std.sys.Stdio.eprintln("usage: wire-oracle encode CASE | roundtrip KIND HEX")
+            return 2u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("wire-oracle: invalid hex")
+            return 1u8
+        }
+        proto.Error { .. } => {
+            std.sys.Stdio.eprintln("wire-oracle: invalid protobuf")
+            return 1u8
+        }
+    }
+    let hex = std.text.to_hex(output)
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$hex\n"))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("wire-oracle: I/O failure")
+            1u8
+        }
+    }
+}

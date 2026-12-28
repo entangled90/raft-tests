@@ -1,0 +1,56 @@
+namespace raft.m4_oracle
+
+test "M4 core oracle replay is deterministic and covers typed failures" {
+    let output = run_scenario("core")?
+    assert output == run_scenario("core")?
+    assert output.starts_with("schema=bloody-raft-m4-v1\nscenario=core\nseed=0\n")
+    assert output.contains("op=1 component=storage kind=new error=\n")
+    assert output.contains("kind=slice_out_of_bounds error=SliceOutOfBounds\n")
+    assert output.contains("kind=commit_out_of_bounds error=CommitOutOfBounds\n")
+    assert output.contains("kind=maybe_append_conflict error=ConflictWithCommitted\n")
+    assert output.contains("op=54 component=log kind=next_with_snapshot error=\n")
+    assert output.contains("op=69 component=log kind=stable_snapshot error=\n")
+}
+
+test "M4 seeded oracle replay covers every component and recorded errors" {
+    let output = run_scenario("seeded")?
+    assert output == run_scenario("seeded")?
+    assert output.starts_with("schema=bloody-raft-m4-v1\nscenario=seeded\nseed=5489\n")
+    assert output.contains("op=1 component=storage kind=")
+    assert output.contains("op=24 component=storage kind=")
+    assert output.contains("op=25 component=unstable kind=")
+    assert output.contains("op=48 component=unstable kind=")
+    assert output.contains("op=49 component=log kind=")
+    assert output.contains("op=72 component=log kind=commit_to error=\n")
+    assert output.contains("error=AppendBeforeCommitted\n")
+    assert output.contains("error=ApplyingOutOfBounds\n")
+    assert output.contains("error=CompactOutOfBounds\n")
+    assert output.contains("error=SnapOutOfDate\n")
+}
+
+test "M4 persistence oracle locks Go verified protobuf bytes and round trips" {
+    let output = run_scenario("persistence")?
+    assert output == run_scenario("persistence")?
+    let lines: Vec<str> = [
+        "schema=bloody-raft-m4-v1",
+        "scenario=persistence",
+        "seed=0",
+        "hard_state=080710021806",
+        "hard_state.roundtrip=080710021806",
+        "conf_state=0801080208042800",
+        "conf_state.roundtrip=0801080208042800",
+        "snapshot=0a057374617465120e0a08080108020804280010061803",
+        "snapshot.roundtrip=0a057374617465120e0a08080108020804280010061803",
+        "entry.0=10021803",
+        "entry.0.roundtrip=10021803",
+        "entry.1=100218042204666f7572",
+        "entry.1.roundtrip=100218042204666f7572",
+        "entry.2=10031805",
+        "entry.2.roundtrip=10031805",
+        "entry.3=100318062200",
+        "entry.3.roundtrip=100318062200",
+        "storage=hard_state=080710021806 snapshot=0a057374617465120e0a08080108020804280010061803 ents=[10021803,100218042204666f7572,10031805,100318062200]",
+    ]
+    let expected = std.text.join(lines, "\n")
+    assert output == "${expected}\n"
+}

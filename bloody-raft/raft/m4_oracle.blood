@@ -1,0 +1,543 @@
+namespace raft.m4_oracle
+
+@derive(Copy, Eq)
+pub enum M4OracleError {
+    UnknownScenario
+}
+
+impl std.Show for M4OracleError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .UnknownScenario => out.push("unknown scenario; expected core, seeded, or persistence")
+        }
+    }
+}
+
+priv struct Operation {
+    component: str
+    kind: str
+}
+
+priv fn emit(mut out: str, ordinal: u64, operation: Operation, error: str, state: str) {
+    out.push("op=$ordinal component=${operation.component} kind=${operation.kind} error=$error\n")
+    out.push(state)
+    out.push("\n")
+}
+
+priv fn emit_storage(mut out: str, mut ordinal: u64, kind: str, error: str, aux: str, storage: raft.MemoryStorage) {
+    ordinal += 1
+    let state = raft.memory_storage_canonical(storage)
+    if aux.is_empty() {
+        emit(mut out, ordinal, Operation { component: "storage", kind: kind.clone() }, error, state)
+    } else {
+        emit(mut out, ordinal, Operation { component: "storage", kind: kind.clone() }, error, "$state $aux")
+    }
+}
+
+priv fn emit_unstable(mut out: str, mut ordinal: u64, kind: str, error: str, aux: str, unstable: raft.Unstable) {
+    ordinal += 1
+    let state = raft.unstable_canonical(unstable)
+    if aux.is_empty() {
+        emit(mut out, ordinal, Operation { component: "unstable", kind: kind.clone() }, error, state)
+    } else {
+        emit(mut out, ordinal, Operation { component: "unstable", kind: kind.clone() }, error, "$state $aux")
+    }
+}
+
+priv fn emit_log(mut out: str, mut ordinal: u64, kind: str, error: str, aux: str, log: raft.RaftLog<raft.MemoryStorage>) {
+    ordinal += 1
+    let state = raft.memory_raft_log_canonical(log)
+    if aux.is_empty() {
+        emit(mut out, ordinal, Operation { component: "log", kind: kind.clone() }, error, state)
+    } else {
+        emit(mut out, ordinal, Operation { component: "log", kind: kind.clone() }, error, "$state $aux")
+    }
+}
+
+priv fn entries(start: u64, terms: Vec<u64>) -> Vec<raft.raftpb.Entry> {
+    let result: Vec<raft.raftpb.Entry> = []
+    let index = start
+    for term in terms {
+        result.push(raft.raftpb.Entry { index: .Some(index), term: .Some(term) })
+        index += 1
+    }
+    result
+}
+
+priv fn entry(index: u64, term: u64, data: Option<Vec<u8>>) -> raft.raftpb.Entry {
+    raft.raftpb.Entry { index: .Some(index), term: .Some(term), data: data.clone() }
+}
+
+priv fn snapshot(index: u64, term: u64) -> raft.raftpb.Snapshot {
+    raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata { index: .Some(index), term: .Some(term) }),
+    }
+}
+
+priv fn conf_state(voters: Vec<u64>) -> raft.raftpb.ConfState {
+    raft.raftpb.ConfState { voters: voters.clone() }
+}
+
+priv fn option_u64(value: Option<u64>) -> str {
+    if value is .Some(number) {
+        "Some($number)"
+    } else {
+        "None"
+    }
+}
+
+priv fn option_snapshot(value: Option<raft.raftpb.Snapshot>) -> str {
+    if value is .Some(snapshot) {
+        let hex = std.text.to_hex(raft.raftpb.Snapshot.encode(snapshot))
+        "Some($hex)"
+    } else {
+        "None"
+    }
+}
+
+priv fn core_storage(mut out: str, mut ordinal: u64) {
+    let storage = raft.MemoryStorage.new()
+    emit_storage(mut out, mut ordinal, "new", "", "", storage)
+    let error: str = try {
+        storage.append(entries(1, [1, 2, 3]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "append", error, "", storage)
+    let outcome: (str, str) = try {
+        let term = storage.term(2)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_storage(mut out, mut ordinal, "term", outcome.1, outcome.0, storage)
+    let outcome: (str, str) = try {
+        let term = storage.term(4)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_storage(mut out, mut ordinal, "term_unavailable", outcome.1, outcome.0, storage)
+    let outcome: (str, str) = try {
+        let values = storage.entries(1, 4, std.u64.MAX)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_storage(mut out, mut ordinal, "entries", outcome.1, outcome.0, storage)
+    let outcome: (str, str) = try {
+        let values = storage.entries(0, 2, std.u64.MAX)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_storage(mut out, mut ordinal, "entries_compacted", outcome.1, outcome.0, storage)
+    let first = storage.first_index()
+    let last = storage.last_index()
+    emit_storage(mut out, mut ordinal, "indexes", "", "first=$first last=$last", storage)
+    let error: str = try {
+        storage.append(entries(2, [9, 9]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "append_overlap", error, "", storage)
+    let error: str = try {
+        storage.compact(2)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "compact", error, "", storage)
+    let error: str = try {
+        storage.compact(1)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "compact_stale", error, "", storage)
+    let outcome: (str, str) = try {
+        let value = storage.create_snapshot(2, .Some(conf_state([1, 2])), .Some(std.bytes.of_str("abc")))?
+        let hex = std.text.to_hex(raft.raftpb.Snapshot.encode(value))
+        ("snapshot=$hex", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_storage(mut out, mut ordinal, "create_snapshot", outcome.1, outcome.0, storage)
+    let error: str = try {
+        storage.create_snapshot(1, .None, .None)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "create_snapshot_stale", error, "", storage)
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(5), vote: .Some(1), commit: .Some(2) }))
+    emit_storage(mut out, mut ordinal, "set_hard_state", "", "", storage)
+    let initial = storage.initial_state()
+    let hard = if initial.0 is .Some(state) {
+        std.text.to_hex(raft.raftpb.HardState.encode(state))
+    } else {
+        "None"
+    }
+    let conf = std.text.to_hex(raft.raftpb.ConfState.encode(initial.1))
+    emit_storage(mut out, mut ordinal, "initial_state", "", "hard=$hard conf=$conf", storage)
+    let error: str = try {
+        storage.apply_snapshot(snapshot(2, 2))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "apply_snapshot_stale", error, "", storage)
+    let error: str = try {
+        storage.apply_snapshot(snapshot(3, 2))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_storage(mut out, mut ordinal, "apply_snapshot", error, "", storage)
+}
+
+priv fn core_unstable(mut out: str, mut ordinal: u64) {
+    let unstable = raft.Unstable.new(5)
+    emit_unstable(mut out, mut ordinal, "new", "", "", unstable)
+    let error: str = try {
+        unstable.truncate_and_append(entries(5, [1, 1]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_unstable(mut out, mut ordinal, "append", error, "", unstable)
+    let last = unstable.maybe_last_index()
+    emit_unstable(mut out, mut ordinal, "maybe_last", "", "last=${option_u64(last)}", unstable)
+    let term = unstable.maybe_term(5)
+    emit_unstable(mut out, mut ordinal, "maybe_term", "", "term=${option_u64(term)}", unstable)
+    let outcome: (str, str) = try {
+        let values = unstable.next_entries()?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_unstable(mut out, mut ordinal, "next_entries", outcome.1, outcome.0, unstable)
+    unstable.accept_in_progress()
+    emit_unstable(mut out, mut ordinal, "accept", "", "", unstable)
+    let outcome: (str, str) = try {
+        let values = unstable.next_entries()?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_unstable(mut out, mut ordinal, "next_in_progress", outcome.1, outcome.0, unstable)
+    let error: str = try {
+        unstable.truncate_and_append(entries(7, [2]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_unstable(mut out, mut ordinal, "append_after_accept", error, "", unstable)
+    unstable.stable_to(raft.EntryId { index: 6, term: 1 })
+    emit_unstable(mut out, mut ordinal, "stable_to", "", "", unstable)
+    unstable.restore(snapshot(10, 4))
+    emit_unstable(mut out, mut ordinal, "restore", "", "", unstable)
+    let first = unstable.maybe_first_index()
+    emit_unstable(mut out, mut ordinal, "maybe_first", "", "first=${option_u64(first)}", unstable)
+    let term = unstable.maybe_term(10)
+    emit_unstable(mut out, mut ordinal, "snapshot_term", "", "term=${option_u64(term)}", unstable)
+    let next = unstable.next_snapshot()
+    emit_unstable(mut out, mut ordinal, "next_snapshot", "", "snapshot=${option_snapshot(next)}", unstable)
+    unstable.accept_in_progress()
+    emit_unstable(mut out, mut ordinal, "accept_snapshot", "", "", unstable)
+    let next = unstable.next_snapshot()
+    emit_unstable(mut out, mut ordinal, "next_snapshot_in_progress", "", "snapshot=${option_snapshot(next)}", unstable)
+    unstable.stable_snap_to(10)
+    emit_unstable(mut out, mut ordinal, "stable_snapshot", "", "", unstable)
+    let outcome: (str, str) = try {
+        let values = unstable.slice(10, 11)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_unstable(mut out, mut ordinal, "slice_out_of_bounds", outcome.1, outcome.0, unstable)
+}
+
+priv fn core_log(mut out: str, mut ordinal: u64) -> () fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.append(entries(1, [1, 2]))?
+    let log: raft.RaftLog<raft.MemoryStorage> = raft.RaftLog.new(move storage)?
+    emit_log(mut out, mut ordinal, "new", "", "", log)
+    let error: str = try {
+        log.append(entries(3, [3, 4]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "append", error, "", log)
+    let outcome: (str, str) = try {
+        let last = log.last_index()?
+        ("last=$last", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "last_index", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let term = log.term(3)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "term", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let conflict = log.find_conflict(entries(3, [3, 9]))?
+        ("conflict=$conflict", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "find_conflict", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let committed = log.maybe_commit(raft.EntryId { index: 4, term: 4 })?
+        ("committed=$committed", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "maybe_commit", outcome.1, outcome.0, log)
+    let error: str = try {
+        log.commit_to(5)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "commit_out_of_bounds", error, "", log)
+    let outcome: (str, str) = try {
+        let values = log.next_unstable_entries()?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "next_unstable", outcome.1, outcome.0, log)
+    log.accept_unstable()
+    emit_log(mut out, mut ordinal, "accept_unstable", "", "", log)
+    let error: str = try {
+        log.storage.append(entries(1, [1, 2, 3, 4]))?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "persist", error, "", log)
+    log.stable_to(raft.EntryId { index: 4, term: 4 })
+    emit_log(mut out, mut ordinal, "stable_to", "", "", log)
+    let outcome: (str, str) = try {
+        let values = log.slice(1, 5, std.u64.MAX)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "slice", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let values = log.next_committed_entries(true)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "next_committed", outcome.1, outcome.0, log)
+    let error: str = try {
+        log.accept_applying(4, 0, true)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "accept_applying", error, "", log)
+    let error: str = try {
+        log.applied_to(4, 0)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "applied_to", error, "", log)
+    let slice = raft.LogSlice {
+        term: 5,
+        prev: raft.EntryId { index: 4, term: 4 },
+        entries: entries(5, [5]),
+    }
+    let outcome: (str, str) = try {
+        let result = log.maybe_append(slice, 5)?
+        ("last=${result.0} appended=${result.1}", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "maybe_append", outcome.1, outcome.0, log)
+    let conflict_slice = raft.LogSlice {
+        term: 6,
+        prev: raft.EntryId { index: 0, term: 0 },
+        entries: entries(1, [9]),
+    }
+    let error: str = try {
+        log.maybe_append(conflict_slice, 6)?
+        ""
+    } catch { failure => raft.log_error_name(failure) }
+    emit_log(mut out, mut ordinal, "maybe_append_conflict", error, "", log)
+    log.restore(snapshot(10, 5))
+    emit_log(mut out, mut ordinal, "restore", "", "", log)
+    let outcome: (str, str) = try {
+        let term = log.term(10)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "snapshot_term", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let term = log.term(9)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "snapshot_compacted", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let values = log.next_committed_entries(true)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "next_with_snapshot", outcome.1, outcome.0, log)
+    let text = log.string()
+    emit_log(mut out, mut ordinal, "string", "", "string=$text", log)
+    let outcome: (str, str) = try {
+        let id = log.last_entry_id()?
+        ("id=${id.index}/${id.term}", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "last_entry_id", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let current = log.is_up_to_date(raft.EntryId { index: 11, term: 5 })?
+        ("up_to_date=$current", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "is_up_to_date", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let result = log.find_conflict_by_term(10, 4)?
+        ("index=${result.0} term=${result.1}", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "find_conflict_by_term", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let values = log.entries(11, std.u64.MAX)?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "entries", outcome.1, outcome.0, log)
+    let outcome: (str, str) = try {
+        let values = log.all_entries()?
+        let canonical = raft.entries_canonical(values)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "all_entries", outcome.1, outcome.0, log)
+    let has_next = log.has_next_committed_entries(true)
+    emit_log(mut out, mut ordinal, "has_next_committed", "", "has_next=$has_next", log)
+    let outcome: (str, str) = try {
+        let has_next = log.has_next_unstable_entries()?
+        ("has_next=$has_next", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "has_next_unstable", outcome.1, outcome.0, log)
+    let has_entries = log.has_next_or_in_progress_unstable_entries()
+    emit_log(mut out, mut ordinal, "has_next_or_in_progress", "", "has_entries=$has_entries", log)
+    let next_snapshot = log.next_unstable_snapshot()
+    emit_log(mut out, mut ordinal, "next_unstable_snapshot", "", "snapshot=${option_snapshot(next_snapshot)}", log)
+    let has_snapshot = log.has_next_unstable_snapshot()
+    emit_log(mut out, mut ordinal, "has_next_unstable_snapshot", "", "has_snapshot=$has_snapshot", log)
+    let outcome: (str, str) = try {
+        let value = log.snapshot()?
+        let hex = std.text.to_hex(raft.raftpb.Snapshot.encode(value))
+        ("snapshot=$hex", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "snapshot", outcome.1, outcome.0, log)
+    let scanned: Vec<raft.raftpb.Entry> = []
+    let outcome: (str, str) = try {
+        log.scan<raft.MemoryStorage, raft.LogError>(11, 11, std.u64.MAX, |values: Vec<raft.raftpb.Entry>| -> () {
+            for value in values {
+                scanned.push(value.clone())
+            }
+        })?
+        let canonical = raft.entries_canonical(scanned)
+        ("entries=$canonical", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "scan", outcome.1, outcome.0, log)
+    let result = try log.term(9)
+    let outcome: (str, str) = try {
+        let term = raft.zero_term_on_out_of_bounds(result)?
+        ("term=$term", "")
+    } catch { failure => ("", raft.log_error_name(failure)) }
+    emit_log(mut out, mut ordinal, "zero_term", outcome.1, outcome.0, log)
+    log.stable_snap_to(10)
+    emit_log(mut out, mut ordinal, "stable_snapshot", "", "", log)
+}
+
+priv fn core_scenario() -> str fails { raft.LogError } {
+    let out = "schema=bloody-raft-m4-v1\nscenario=core\nseed=0\n"
+    let ordinal: u64 = 0
+    core_storage(mut out, mut ordinal)
+    core_unstable(mut out, mut ordinal)
+    core_log(mut out, mut ordinal)?
+    out
+}
+
+priv fn entry_roundtrip(value: raft.raftpb.Entry) -> (str, str) fails { proto.Error } {
+    let encoded = raft.raftpb.Entry.encode(value)
+    let decoded = raft.raftpb.Entry.decode(encoded, proto.Options.standard())?
+    let roundtrip = raft.raftpb.Entry.encode(decoded)
+    (std.text.to_hex(encoded), std.text.to_hex(roundtrip))
+}
+
+priv fn hard_state_roundtrip(value: raft.raftpb.HardState) -> (str, str) fails { proto.Error } {
+    let encoded = raft.raftpb.HardState.encode(value)
+    let decoded = raft.raftpb.HardState.decode(encoded, proto.Options.standard())?
+    let roundtrip = raft.raftpb.HardState.encode(decoded)
+    (std.text.to_hex(encoded), std.text.to_hex(roundtrip))
+}
+
+priv fn conf_state_roundtrip(value: raft.raftpb.ConfState) -> (str, str) fails { proto.Error } {
+    let encoded = raft.raftpb.ConfState.encode(value)
+    let decoded = raft.raftpb.ConfState.decode(encoded, proto.Options.standard())?
+    let roundtrip = raft.raftpb.ConfState.encode(decoded)
+    (std.text.to_hex(encoded), std.text.to_hex(roundtrip))
+}
+
+priv fn snapshot_roundtrip(value: raft.raftpb.Snapshot) -> (str, str) fails { proto.Error } {
+    let encoded = raft.raftpb.Snapshot.encode(value)
+    let decoded = raft.raftpb.Snapshot.decode(encoded, proto.Options.standard())?
+    let roundtrip = raft.raftpb.Snapshot.encode(decoded)
+    (std.text.to_hex(encoded), std.text.to_hex(roundtrip))
+}
+
+priv fn persistence_scenario() -> str fails { raft.LogError, proto.Error } {
+    let storage = raft.MemoryStorage.new()
+    let initial_conf = raft.raftpb.ConfState { voters: [1, 2], learners: [3], auto_leave: .Some(true) }
+    let initial_snapshot = raft.raftpb.Snapshot {
+        data: .Some([0, 255]),
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(initial_conf),
+            index: .Some(3),
+            term: .Some(2),
+        }),
+    }
+    storage.apply_snapshot(initial_snapshot)?
+    storage.append([
+        entry(4, 2, .Some(std.bytes.of_str("four"))),
+        entry(5, 3, .None),
+        entry(6, 3, .Some([])),
+    ])?
+    storage.create_snapshot(6, .Some(conf_state([1, 2, 4])), .Some(std.bytes.of_str("state")))?
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(7), vote: .Some(2), commit: .Some(6) }))
+    let persisted_snapshot = storage.snapshot()
+    let initial = storage.initial_state()
+    let out = "schema=bloody-raft-m4-v1\nscenario=persistence\nseed=0\n"
+    if initial.0 is .Some(hard_state) {
+        let wires = hard_state_roundtrip(hard_state)?
+        out.push("hard_state=${wires.0}\nhard_state.roundtrip=${wires.1}\n")
+    } else {
+        out.push("hard_state=None\nhard_state.roundtrip=None\n")
+    }
+    let conf_wires = conf_state_roundtrip(initial.1)?
+    out.push("conf_state=${conf_wires.0}\nconf_state.roundtrip=${conf_wires.1}\n")
+    let snapshot_wires = snapshot_roundtrip(persisted_snapshot)?
+    out.push("snapshot=${snapshot_wires.0}\nsnapshot.roundtrip=${snapshot_wires.1}\n")
+    let stored = storage.stored_entries()
+    for index in 0..stored.len() {
+        let wires = entry_roundtrip(stored[index])?
+        out.push("entry.$index=${wires.0}\nentry.$index.roundtrip=${wires.1}\n")
+    }
+    let canonical = raft.memory_storage_canonical(storage)
+    out.push("storage=$canonical\n")
+    out
+}
+
+pub fn run_scenario(scenario: str) -> str fails { M4OracleError, raft.LogError, proto.Error } {
+    if scenario == "core" {
+        core_scenario()?
+    } else if scenario == "seeded" {
+        seeded_scenario()?
+    } else if scenario == "persistence" {
+        persistence_scenario()?
+    } else {
+        fail .UnknownScenario
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-m4-oracle core|seeded|persistence")
+        return 2u8
+    }
+    let output = try {
+        run_scenario(args[0].clone())?
+    } catch {
+        M4OracleError.UnknownScenario => {
+            std.sys.Stdio.eprintln("blood-m4-oracle: unknown scenario")
+            return 1u8
+        }
+        raft.LogError.Compacted | raft.LogError.Unavailable | raft.LogError.SnapOutOfDate |
+        raft.LogError.SnapshotTemporarilyUnavailable | raft.LogError.EntriesOutOfBounds { .. } |
+        raft.LogError.SnapshotOutOfBounds { .. } | raft.LogError.CompactOutOfBounds { .. } |
+        raft.LogError.MissingEntry { .. } | raft.LogError.EmptyAppend | raft.LogError.InvalidSlice { .. } |
+        raft.LogError.SliceOutOfBounds { .. } | raft.LogError.ConflictWithCommitted { .. } |
+        raft.LogError.AppendBeforeCommitted { .. } | raft.LogError.CommitOutOfBounds { .. } |
+        raft.LogError.AppliedOutOfBounds { .. } | raft.LogError.ApplyingOutOfBounds { .. } |
+        raft.LogError.ApplyingSizeNotPositive { .. } | raft.LogError.EmptyScan { .. } |
+        raft.LogError.UnexpectedStorage | raft.LogError.StorageIo { .. } => {
+            std.sys.Stdio.eprintln("blood-m4-oracle: log failure")
+            return 1u8
+        }
+        proto.Error { .. } => {
+            std.sys.Stdio.eprintln("blood-m4-oracle: protobuf failure")
+            return 1u8
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-m4-oracle: I/O failure")
+            1u8
+        }
+    }
+}

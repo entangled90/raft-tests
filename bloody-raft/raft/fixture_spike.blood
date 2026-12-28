@@ -1,0 +1,114 @@
+namespace raft.fixture_spike
+
+pub struct FixtureCase {
+    pub directive: str
+    pub input: Vec<str>
+    pub expected: Vec<str>
+}
+
+@derive(Copy)
+pub enum FixtureError {
+    MissingDirective
+    MissingSeparator
+    UnsupportedCommand
+    MalformedArgument
+    VoteLengthMismatch
+}
+
+priv fn parse_fixture(text: str) -> Vec<FixtureCase> fails { FixtureError } {
+    let lines = text.lines()
+    let cases: Vec<FixtureCase> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0 || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        let directive = line
+        i += 1
+        let input: Vec<str> = []
+        while i < lines.len() && lines[i].trim() != "----" {
+            input.push(lines[i].clone())
+            i += 1
+        }
+        if i == lines.len() {
+            fail .MissingSeparator
+        }
+        i += 1
+        let expected: Vec<str> = []
+        while i < lines.len() {
+            let output_line = lines[i].trim()
+            if output_line.len() == 0 || output_line.starts_with("#") {
+                break
+            }
+            expected.push(lines[i].clone())
+            i += 1
+        }
+        cases.push(FixtureCase { directive, input, expected })
+    }
+    if cases.len() == 0 {
+        fail .MissingDirective
+    }
+    cases
+}
+
+priv fn parse_cfg(arg: str) -> Vec<u64> fails { FixtureError } {
+    if !arg.starts_with("cfg=(") || !arg.ends_with(")") {
+        fail .MalformedArgument
+    }
+    let inner = arg[5..arg.len() - 1].clone()
+    if inner.len() == 0 {
+        return []
+    }
+    let ids: Vec<u64> = []
+    for token in inner.split(",") {
+        ids.push(std.num.parse_u64(token) ?? fail .MalformedArgument)
+    }
+    ids
+}
+
+priv fn parse_votes(arg: str) -> Vec<str> fails { FixtureError } {
+    if !arg.starts_with("votes=(") || !arg.ends_with(")") {
+        fail .MalformedArgument
+    }
+    let inner = arg[7..arg.len() - 1].clone()
+    if inner.len() == 0 {
+        return []
+    }
+    inner.split(",")
+}
+
+priv fn execute_vote(directive: str) -> str fails { FixtureError } {
+    let parts = directive.split(" ")
+    if parts.len() == 0 || parts[0] != "vote" || parts.len() > 3 {
+        fail .UnsupportedCommand
+    }
+    let ids: Vec<u64> = if parts.len() > 1 { parse_cfg(parts[1])? } else { [] }
+    let votes: Vec<str> = if parts.len() > 2 { parse_votes(parts[2])? } else { [] }
+    if ids.len() != votes.len() {
+        fail .VoteLengthMismatch
+    }
+    if ids.len() == 0 {
+        return "VoteWon"
+    }
+    let yes: u64 = 0
+    let missing: u64 = 0
+    for i in 0..ids.len() {
+        if votes[i] == "y" {
+            yes += 1
+        } else if votes[i] == "_" {
+            missing += 1
+        } else if votes[i] != "n" {
+            fail .MalformedArgument
+        }
+    }
+    let quorum = ids.len() / 2 + 1
+    if yes >= quorum {
+        "VoteWon"
+    } else if yes + missing >= quorum {
+        "VotePending"
+    } else {
+        "VoteLost"
+    }
+}

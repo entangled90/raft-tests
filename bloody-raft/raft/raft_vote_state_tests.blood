@@ -1,0 +1,262 @@
+namespace raft
+
+@derive(Copy)
+priv struct RecvVoteCase {
+    state: StateType
+    index: u64
+    log_term: u64
+    vote_for: u64
+    rejected: bool
+}
+
+priv fn recv_vote_cases(message_type: raft.raftpb.MessageType) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let cases: Vec<RecvVoteCase> = [
+        RecvVoteCase { state: .StateFollower, index: 0, log_term: 0, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 0, log_term: 1, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 0, log_term: 2, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 0, log_term: 3, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 1, log_term: 0, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 1, log_term: 1, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 1, log_term: 2, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 1, log_term: 3, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 2, log_term: 0, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 2, log_term: 1, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 2, log_term: 2, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 2, log_term: 3, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 0, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 1, vote_for: NONE, rejected: true },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 2, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 3, vote_for: NONE, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 2, vote_for: 2, rejected: false },
+        RecvVoteCase { state: .StateFollower, index: 3, log_term: 2, vote_for: 1, rejected: true },
+        RecvVoteCase { state: .StateLeader, index: 3, log_term: 3, vote_for: 1, rejected: true },
+        RecvVoteCase { state: .StatePreCandidate, index: 3, log_term: 3, vote_for: 1, rejected: true },
+        RecvVoteCase { state: .StateCandidate, index: 3, log_term: 3, vote_for: 1, rejected: true },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1])?
+        node.state = case.state
+        node.vote = case.vote_for
+        let storage = MemoryStorage.new()
+        storage.append(test_entries(0, [0, 2, 2]))?
+        node.raft_log = RaftLog.new(move storage)?
+        let last_term = node.raft_log.last_entry_id()?.term
+        let term = std.num.max(last_term, case.log_term)
+        node.term = term
+        let _ = node.step(.Some(raft.raftpb.Message {
+            message_type: .Some(message_type), term: .Some(term), from_id: .Some(2),
+            index: .Some(case.index), log_term: .Some(case.log_term),
+        }))?
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        let expected_type = if message_type is .MsgVote { raft.raftpb.MessageType.MsgVoteResp } else { raft.raftpb.MessageType.MsgPreVoteResp }
+        assert messages[0].message_type == .Some(expected_type)
+        assert (messages[0].reject ?? false) == case.rejected
+    }
+}
+
+test "M6 core receive vote" {
+    recv_vote_cases(.MsgVote)?
+}
+
+test "M6 core receive pre-vote" {
+    recv_vote_cases(.MsgPreVote)?
+}
+
+@derive(Copy)
+priv struct TransitionCase {
+    from: StateType
+    to: StateType
+    allowed: bool
+    term: u64
+    lead: u64
+}
+
+test "M6 core state transitions" {
+    let cases: Vec<TransitionCase> = [
+        TransitionCase { from: .StateFollower, to: .StateFollower, allowed: true, term: 1, lead: NONE },
+        TransitionCase { from: .StateFollower, to: .StatePreCandidate, allowed: true, term: 0, lead: NONE },
+        TransitionCase { from: .StateFollower, to: .StateCandidate, allowed: true, term: 1, lead: NONE },
+        TransitionCase { from: .StateFollower, to: .StateLeader, allowed: false, term: 0, lead: NONE },
+        TransitionCase { from: .StatePreCandidate, to: .StateFollower, allowed: true, term: 0, lead: NONE },
+        TransitionCase { from: .StatePreCandidate, to: .StatePreCandidate, allowed: true, term: 0, lead: NONE },
+        TransitionCase { from: .StatePreCandidate, to: .StateCandidate, allowed: true, term: 1, lead: NONE },
+        TransitionCase { from: .StatePreCandidate, to: .StateLeader, allowed: true, term: 0, lead: 1 },
+        TransitionCase { from: .StateCandidate, to: .StateFollower, allowed: true, term: 0, lead: NONE },
+        TransitionCase { from: .StateCandidate, to: .StatePreCandidate, allowed: true, term: 0, lead: NONE },
+        TransitionCase { from: .StateCandidate, to: .StateCandidate, allowed: true, term: 1, lead: NONE },
+        TransitionCase { from: .StateCandidate, to: .StateLeader, allowed: true, term: 0, lead: 1 },
+        TransitionCase { from: .StateLeader, to: .StateFollower, allowed: true, term: 1, lead: NONE },
+        TransitionCase { from: .StateLeader, to: .StatePreCandidate, allowed: false, term: 0, lead: NONE },
+        TransitionCase { from: .StateLeader, to: .StateCandidate, allowed: false, term: 1, lead: NONE },
+        TransitionCase { from: .StateLeader, to: .StateLeader, allowed: true, term: 0, lead: 1 },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1])?
+        node.state = case.from
+        let allowed = try {
+            match case.to {
+                .StateFollower => node.become_follower(case.term, case.lead)?
+                .StatePreCandidate => node.become_pre_candidate()?
+                .StateCandidate => node.become_candidate()?
+                .StateLeader => node.become_leader()?
+                .Unknown { .. } => fail RaftError.Message { message: "unexpected state" }
+            }
+            true
+        } catch {
+            RaftError.Message { .. } => false
+            failure => fail failure
+        }
+        assert allowed == case.allowed
+        if allowed {
+            assert node.term == case.term
+            assert node.lead == case.lead
+        }
+    }
+}
+
+test "M6 core all servers step down" {
+    let cases: Vec<(StateType, u64)> = [(.StateFollower, 0), (.StatePreCandidate, 0), (.StateCandidate, 0), (.StateLeader, 1)]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        match case.0 {
+            .StateFollower => node.become_follower(1, NONE)?
+            .StatePreCandidate => node.become_pre_candidate()?
+            .StateCandidate => node.become_candidate()?
+            .StateLeader => {
+                node.become_candidate()?
+                node.become_leader()?
+            }
+            .Unknown { .. } => fail RaftError.Message { message: "unexpected state" }
+        }
+        for message_type in [raft.raftpb.MessageType.MsgVote, raft.raftpb.MessageType.MsgApp] {
+            let _ = node.step(.Some(raft.raftpb.Message {
+                from_id: .Some(2), message_type: .Some(message_type), term: .Some(3), log_term: .Some(3),
+            }))?
+            assert node.state is .StateFollower
+            assert node.term == 3
+            assert node.raft_log.last_index()? == case.1
+            assert node.raft_log.all_entries()?.len() == case.1
+            let expected_lead = if message_type is .MsgVote { NONE } else { 2 }
+            assert node.lead == expected_lead
+        }
+    }
+}
+
+priv fn candidate_reset_term(message_type: raft.raftpb.MessageType) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let first = network_raft(1, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let second = network_raft(2, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let third = network_raft(3, raft.raftpb.ConfState { voters: [1, 2, 3] })?
+    let peers: Vec<NetworkPeer> = [.Node(first), .Node(second), .Node(third)]
+    let network = network_new(peers, false)?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+    assert network_node(network, 3)?.state is .StateFollower
+    network_isolate(mut network, 3)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+
+    let node = network_take(mut network, 3)?
+    node.reset_randomized_election_timeout()
+    let timeout = node.randomized_election_timeout
+    for _ in 0..timeout {
+        let _ = node.tick()?
+    }
+    advance_test_messages(mut node)?
+    network_put(mut network, 3, move node)
+    assert network_node(network, 3)?.state is .StateCandidate
+    network_recover(mut network)
+    let leader_term = network_node(network, 1)?.term
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(3), term: .Some(leader_term), message_type: .Some(message_type),
+    })?
+    let candidate = network_node(network, 3)?
+    assert candidate.state is .StateFollower
+    assert candidate.term == leader_term
+}
+
+test "M6 core candidate resets term on heartbeat" {
+    candidate_reset_term(.MsgHeartbeat)?
+}
+
+test "M6 core candidate resets term on append" {
+    candidate_reset_term(.MsgApp)?
+}
+
+priv fn candidate_self_vote_after_loss(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.pre_vote = pre_vote
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    }))?
+    let steps = take_test_after_append(mut node)
+    let term = node.term
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), term: .Some(term), message_type: .Some(.MsgHeartbeat),
+    }))?
+    assert node.state is .StateFollower
+    step_or_send_test(mut node, steps)?
+    assert node.state is .StateFollower
+    assert node.trk.tally_votes().granted == 0
+}
+
+test "M6 core candidate self-vote after lost election" {
+    candidate_self_vote_after_loss(false)?
+}
+
+test "M6 core candidate self-vote after lost election pre-vote" {
+    candidate_self_vote_after_loss(true)?
+}
+
+test "M6 core delayed pre-candidate self-vote after becoming candidate" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.pre_vote = true
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    }))?
+    assert node.state is .StatePreCandidate
+    let delayed = take_test_after_append(mut node)
+    let pre_vote_term = node.term + 1
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), term: .Some(pre_vote_term), message_type: .Some(.MsgPreVoteResp),
+    }))?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(1), term: .Some(pre_vote_term), message_type: .Some(.MsgPreVoteResp),
+    }))?
+    assert node.state is .StateCandidate
+    step_or_send_test(mut node, delayed)?
+    assert node.state is .StateCandidate
+    let steps = take_test_after_append(mut node)
+    assert node.trk.tally_votes().granted == 0
+    let term = node.term
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), term: .Some(term), message_type: .Some(.MsgVoteResp),
+    }))?
+    assert node.state is .StateCandidate
+    step_or_send_test(mut node, steps)?
+    assert node.state is .StateLeader
+}
+
+test "M6 core leader self-ack after term change is ignored" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+    let steps = take_test_after_append(mut node)
+    let term = node.term + 1
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), term: .Some(term), message_type: .Some(.MsgHeartbeat),
+    }))?
+    assert node.state is .StateFollower
+    step_or_send_test(mut node, steps)?
+    assert node.state is .StateFollower
+}

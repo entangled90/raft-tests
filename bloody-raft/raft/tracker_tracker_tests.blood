@@ -1,0 +1,202 @@
+namespace raft.tracker
+
+priv fn make_set(ids: Vec<u64>) -> Set<u64> {
+    let values: Set<u64> = Set.new()
+    for id in ids {
+        values.insert(id)
+    }
+    values
+}
+
+priv fn make_majority(ids: Vec<u64>) -> raft.quorum.MajorityConfig {
+    raft.quorum.MajorityConfig.new(ids)
+}
+
+priv fn make_joint(first: Vec<u64>, second: Vec<u64>) -> raft.quorum.JointConfig {
+    raft.quorum.JointConfig {
+        first: make_majority(first),
+        second: make_majority(second),
+    }
+}
+
+priv fn make_tracker(config: Config) -> ProgressTracker {
+    let tracker = make_progress_tracker(17, 1024)
+    tracker.config = config.clone()
+    tracker
+}
+
+priv fn add_progress(mut tracker: ProgressTracker, id: u64, r#match: u64, next: u64, learner: bool, recent: bool) {
+    let inflights = Inflights.new(tracker.max_inflight, tracker.max_inflight_bytes)
+    tracker.progress.insert(id, Progress {
+        r#match,
+        next,
+        recent_active: recent,
+        is_learner: learner,
+        inflights,
+    })
+}
+
+test "tracker config strings preserve nil and empty learner sets" {
+    let config = Config {
+        voters: make_joint([1, 2], [2, 3]),
+        auto_leave: true,
+        learners: .Some(make_set([5, 4])),
+        learners_next: .Some(make_set([6])),
+    }
+    assert config_string(config) == "voters=(1 2)&&(2 3) learners=(4 5) learners_next=(6) autoleave"
+    let default_config = Config { voters: make_joint([1], []) }
+    assert config_string(default_config) == "voters=(1)"
+    let empty_learners = Config {
+        voters: make_joint([1], []),
+        learners: .Some(make_set([])),
+        learners_next: .Some(make_set([])),
+    }
+    assert config_string(empty_learners) == "voters=(1) learners=() learners_next=()"
+}
+
+test "tracker config clone is deep and preserves upstream auto leave behavior" {
+    let config = Config {
+        voters: make_joint([1, 2], [2, 3]),
+        auto_leave: true,
+        learners: .Some(make_set([4])),
+        learners_next: .Some(make_set([5])),
+    }
+    let cloned = config.clone_config()
+    assert config.auto_leave
+    assert !cloned.auto_leave
+    assert cloned.learners == config.learners
+    assert cloned.learners_next == config.learners_next
+    cloned.voters.first.voters.insert(9)
+    assert !config.voters.first.voters.contains(9)
+    assert cloned.voters.first.voters.contains(9)
+}
+
+test "tracker conf state is sorted and includes auto leave presence" {
+    let tracker = make_tracker(Config {
+        voters: make_joint([3, 1, 2], [6, 4, 5]),
+        auto_leave: true,
+        learners: .Some(make_set([9, 7, 8])),
+        learners_next: .Some(make_set([11, 10])),
+    })
+    let state = tracker.conf_state()
+    assert state.voters == [1, 2, 3]
+    assert state.voters_outgoing == [4, 5, 6]
+    assert state.learners == [7, 8, 9]
+    assert state.learners_next == [10, 11]
+    assert state.auto_leave == .Some(true)
+
+    let empty = make_progress_tracker(17, 1024).conf_state()
+    assert empty.voters.is_empty()
+    assert empty.voters_outgoing.is_empty()
+    assert empty.learners.is_empty()
+    assert empty.learners_next.is_empty()
+    assert empty.auto_leave == .Some(false)
+}
+
+test "tracker singleton and committed use current joint configuration" {
+    let singleton = make_tracker(Config { voters: make_joint([1], []) })
+    assert singleton.is_singleton()
+    assert !make_tracker(Config { voters: make_joint([1, 2], []) }).is_singleton()
+    assert !make_tracker(Config { voters: make_joint([1], [2]) }).is_singleton()
+
+    let tracker = make_tracker(Config { voters: make_joint([1, 2, 3], [2, 3, 4]) })
+    add_progress(mut tracker, 1, 10, 11, false, true)
+    add_progress(mut tracker, 2, 20, 21, false, true)
+    add_progress(mut tracker, 3, 30, 31, false, true)
+    add_progress(mut tracker, 4, 40, 41, false, true)
+    assert tracker.committed() == 20
+    assert make_progress_tracker(17, 1024).committed() == std.u64.MAX
+}
+
+test "tracker visit is sorted and modify updates in place" {
+    let tracker = make_tracker(Config {})
+    add_progress(mut tracker, 10, 10, 11, false, true)
+    add_progress(mut tracker, 2, 20, 21, false, true)
+    add_progress(mut tracker, 1, 30, 31, false, true)
+    let visited: Vec<u64> = []
+    tracker.visit(|id: u64, progress: view Progress| -> () {
+        visited.push(id)
+        assert progress.r#match > 0
+    })
+    assert visited == [1, 2, 10]
+    assert tracker.modify(2, |mut progress: Progress| -> () { progress.r#match = 99 })
+    assert tracker.progress.get_view(2) is .Some(progress) && progress.r#match == 99
+    assert !tracker.modify(99, |mut progress: Progress| -> () { progress.r#match = 1 })
+}
+
+test "tracker quorum active skips learners and respects joint votes" {
+    let tracker = make_tracker(Config { voters: make_joint([1, 2, 3], []) })
+    add_progress(mut tracker, 1, 0, 1, false, true)
+    add_progress(mut tracker, 2, 0, 1, false, true)
+    add_progress(mut tracker, 3, 0, 1, false, false)
+    assert tracker.quorum_active()
+    assert tracker.modify(2, |mut progress: Progress| -> () { progress.recent_active = false })
+    assert !tracker.quorum_active()
+
+    let with_learner = make_tracker(Config { voters: make_joint([1, 2], []) })
+    add_progress(mut with_learner, 1, 0, 1, false, true)
+    add_progress(mut with_learner, 2, 0, 1, true, false)
+    assert !with_learner.quorum_active()
+}
+
+test "tracker node views are sorted and empty learners map to none" {
+    let tracker = make_tracker(Config {
+        voters: make_joint([3, 1, 2], [5, 4]),
+        learners: .Some(make_set([9, 7, 8])),
+    })
+    assert tracker.voter_nodes() == [1, 2, 3, 4, 5]
+    assert tracker.learner_nodes() == .Some([7, 8, 9])
+    assert make_tracker(Config {}).learner_nodes() is .None
+    assert make_tracker(Config { learners: .Some(make_set([])) }).learner_nodes() is .None
+}
+
+test "tracker voting is first vote wins and tally skips learners and removed nodes" {
+    let tracker = make_tracker(Config { voters: make_joint([1, 2, 3], []) })
+    add_progress(mut tracker, 1, 0, 1, false, true)
+    add_progress(mut tracker, 2, 0, 1, false, true)
+    add_progress(mut tracker, 3, 0, 1, false, true)
+    add_progress(mut tracker, 4, 0, 1, true, true)
+    tracker.record_vote(1, true)
+    tracker.record_vote(1, false)
+    tracker.record_vote(2, false)
+    tracker.record_vote(3, true)
+    tracker.record_vote(4, true)
+    tracker.record_vote(99, true)
+    let tally = tracker.tally_votes()
+    assert tally.granted == 2
+    assert tally.rejected == 1
+    assert tally.result is .VoteWon
+    assert tracker.votes.lookup(1) == .Some(true)
+
+    tracker.reset_votes()
+    let reset = tracker.tally_votes()
+    assert reset.granted == 0
+    assert reset.rejected == 0
+    assert reset.result is .VotePending
+    assert make_progress_tracker(17, 1024).tally_votes().result is .VoteWon
+}
+
+test "tracker canonical output is independent of insertion order" {
+    let first = make_tracker(Config {
+        voters: make_joint([1, 2], [2, 3]),
+        learners: .Some(make_set([4])),
+        auto_leave: true,
+    })
+    add_progress(mut first, 2, 20, 21, false, true)
+    add_progress(mut first, 1, 10, 11, false, false)
+    first.record_vote(2, true)
+    first.record_vote(1, false)
+
+    let second = make_tracker(Config {
+        voters: make_joint([2, 1], [3, 2]),
+        learners: .Some(make_set([4])),
+        auto_leave: true,
+    })
+    add_progress(mut second, 1, 10, 11, false, false)
+    add_progress(mut second, 2, 20, 21, false, true)
+    second.record_vote(1, false)
+    second.record_vote(2, true)
+    assert tracker_canonical(first) == tracker_canonical(second)
+    assert first.max_inflight == 17
+    assert first.max_inflight_bytes == 1024
+}

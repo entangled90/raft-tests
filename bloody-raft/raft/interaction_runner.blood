@@ -1,0 +1,779 @@
+namespace raft.interaction
+
+@derive(Copy)
+priv struct Recipient {
+    id: u64
+    drop: bool
+}
+
+priv fn part(parts: Vec<str>, index: u64) -> str fails { InteractionError } {
+    parts.get_cloned(index) ?? fail .MalformedArgument
+}
+
+priv fn split_parts(directive: str) -> Vec<str> fails { InteractionError } {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < directive.len() {
+        let byte = directive.byte(i)
+        if byte == '(' {
+            depth += 1
+        } else if byte == ')' {
+            if depth == 0 {
+                fail .MalformedArgument
+            }
+            depth -= 1
+        } else if byte == ' ' && depth == 0 {
+            if i > start {
+                parts.push(directive[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        fail .MalformedArgument
+    }
+    if start < directive.len() {
+        parts.push(directive[start..directive.len()].clone())
+    }
+    if parts.is_empty() {
+        fail .MissingDirective
+    }
+    parts
+}
+
+priv fn equals_index(value: str) -> Option<u64> {
+    for i in 0..value.len() {
+        if value.byte(i) == '=' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn argument_key(value: str) -> str {
+    if equals_index(value) is .Some(index) {
+        value[0..index].clone()
+    } else {
+        value
+    }
+}
+
+priv fn argument_values(value: str) -> Vec<str> fails { InteractionError } {
+    if equals_index(value) is .None {
+        return []
+    }
+    let index = equals_index(value).unwrap_or(0)
+    let raw = value[index + 1..value.len()].clone()
+    if raw.starts_with("(") {
+        if !raw.ends_with(")") {
+            fail .MalformedArgument
+        }
+        let inner = raw[1..raw.len() - 1].clone()
+        if inner.is_empty() {
+            return []
+        }
+        let values: Vec<str> = []
+        for item in inner.split(",") {
+            values.push(item.trim())
+        }
+        values
+    } else {
+        [raw]
+    }
+}
+
+priv fn argument_present(parts: Vec<str>, key: str) -> bool {
+    for i in 1..parts.len() {
+        if argument_key(parts[i]) == key && equals_index(parts[i]) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn argument_values_for(parts: Vec<str>, key: str) -> Vec<str> fails { InteractionError } {
+    let values: Vec<str> = []
+    for i in 1..parts.len() {
+        if argument_key(parts[i]) == key {
+            for value in argument_values(parts[i])? {
+                values.push(value.clone())
+            }
+        }
+    }
+    values
+}
+
+priv fn argument_value(parts: Vec<str>, key: str, default: str) -> str fails { InteractionError } {
+    let values = argument_values_for(parts, key)?
+    if values.is_empty() { default } else { values[0].clone() }
+}
+
+priv fn parse_u64(raw: str) -> u64 fails { InteractionError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail .MalformedArgument
+    }
+}
+
+priv fn parse_i64(raw: str) -> i64 fails { InteractionError } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        _ => fail .MalformedArgument
+    }
+}
+
+priv fn parse_bool(raw: str) -> bool fails { InteractionError } {
+    match raw {
+        "true" => true
+        "false" => false
+        _ => fail .MalformedArgument
+    }
+}
+
+priv fn lower(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        out.push(std.text.from_scalar(std.text.ascii_lower(value.byte(i)).to_u32()))
+    }
+    out
+}
+
+priv fn message_type_named(name: str) -> Option<raft.raftpb.MessageType> {
+    match name {
+        "MsgHup" => .Some(.MsgHup)
+        "MsgBeat" => .Some(.MsgBeat)
+        "MsgProp" => .Some(.MsgProp)
+        "MsgApp" => .Some(.MsgApp)
+        "MsgAppResp" => .Some(.MsgAppResp)
+        "MsgVote" => .Some(.MsgVote)
+        "MsgVoteResp" => .Some(.MsgVoteResp)
+        "MsgSnap" => .Some(.MsgSnap)
+        "MsgHeartbeat" => .Some(.MsgHeartbeat)
+        "MsgHeartbeatResp" => .Some(.MsgHeartbeatResp)
+        "MsgUnreachable" => .Some(.MsgUnreachable)
+        "MsgSnapStatus" => .Some(.MsgSnapStatus)
+        "MsgCheckQuorum" => .Some(.MsgCheckQuorum)
+        "MsgTransferLeader" => .Some(.MsgTransferLeader)
+        "MsgTimeoutNow" => .Some(.MsgTimeoutNow)
+        "MsgReadIndex" => .Some(.MsgReadIndex)
+        "MsgReadIndexResp" => .Some(.MsgReadIndexResp)
+        "MsgPreVote" => .Some(.MsgPreVote)
+        "MsgPreVoteResp" => .Some(.MsgPreVoteResp)
+        "MsgStorageAppend" => .Some(.MsgStorageAppend)
+        "MsgStorageAppendResp" => .Some(.MsgStorageAppendResp)
+        "MsgStorageApply" => .Some(.MsgStorageApply)
+        "MsgStorageApplyResp" => .Some(.MsgStorageApplyResp)
+        "MsgForgetLeader" => .Some(.MsgForgetLeader)
+        _ => .None
+    }
+}
+
+priv fn check_node(env: InteractionEnv, id: u64) -> () fails { InteractionError } {
+    if id == 0 || id > env.nodes.len() {
+        fail .InvalidNode { id }
+    }
+}
+
+priv fn positional_ids(parts: Vec<str>) -> Vec<u64> fails { InteractionError } {
+    let ids: Vec<u64> = []
+    for i in 1..parts.len() {
+        if equals_index(parts[i]) is .None {
+            ids.push(parse_u64(argument_key(parts[i]))?)
+        }
+    }
+    ids
+}
+
+priv fn emit_line(mut env: InteractionEnv, indent: str, line: str) {
+    if !env.quiet {
+        env.output.push("$indent$line")
+    }
+}
+
+priv fn emit_text(mut env: InteractionEnv, indent: str, text: str) {
+    if env.quiet {
+        return
+    }
+    for line in text.lines() {
+        env.output.push("$indent$line")
+    }
+}
+
+priv fn emit_message(mut env: InteractionEnv, indent: str, prefix: str, message: raft.raftpb.Message) {
+    if env.quiet {
+        return
+    }
+    let first = true
+    for line in raft.describe_message(message).lines() {
+        if first {
+            env.output.push("$indent$prefix$line")
+            first = false
+        } else {
+            env.output.push("$indent$line")
+        }
+    }
+}
+
+priv fn process_append(mut env: InteractionEnv, id: u64, state: Option<raft.raftpb.HardState>, entries: Vec<raft.raftpb.Entry>, snapshot: Option<raft.raftpb.Snapshot>) -> () fails { InteractionError, raft.LogError } {
+    check_node(env, id)?
+    if !raft.is_empty_hard_state(state) {
+        env.nodes[id - 1].raw.raft.raft_log.storage.set_hard_state(state)
+    }
+    if !raft.is_empty_snap(snapshot) {
+        if !entries.is_empty() {
+            fail .SnapshotAndEntries
+        }
+        env.nodes[id - 1].raw.raft.raft_log.storage.apply_snapshot(snapshot.clone().unwrap_or(raft.raftpb.Snapshot {}))?
+        return
+    }
+    env.nodes[id - 1].raw.raft.raft_log.storage.append(entries)?
+}
+
+priv fn process_apply(mut env: InteractionEnv, id: u64, entries: Vec<raft.raftpb.Entry>) -> () fails { InteractionError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    check_node(env, id)?
+    for entry in entries {
+        let update: Vec<u8> = []
+        let conf_state: Option<raft.raftpb.ConfState> = .None
+        match entry.entry_type ?? .EntryNormal {
+            .EntryConfChange => {
+                let change = raft.raftpb.ConfChange.decode(entry.data.clone() ?? [], proto.Options.standard())?
+                update = change.context.clone() ?? []
+                conf_state = .Some(env.nodes[id - 1].raw.apply_conf_change(.V1(change))?)
+            }
+            .EntryConfChangeV2 => {
+                let change = raft.raftpb.ConfChangeV2.decode(entry.data.clone() ?? [], proto.Options.standard())?
+                update = change.context.clone() ?? []
+                conf_state = .Some(env.nodes[id - 1].raw.apply_conf_change(.V2(change))?)
+            }
+            _ => update = entry.data.clone() ?? [],
+        }
+        let last = env.nodes[id - 1].raw.raft.raft_log.storage.snapshot()
+        let data = last.data.clone() ?? []
+        for byte in update {
+            data.push(byte)
+        }
+        let last_metadata = last.metadata.clone() ?? raft.raftpb.SnapshotMetadata {}
+        let next_conf_state: Option<raft.raftpb.ConfState> = if conf_state is .Some(state) {
+            conf_state
+        } else {
+            .Some(last_metadata.conf_state.clone() ?? raft.raftpb.ConfState {})
+        }
+        let metadata = raft.raftpb.SnapshotMetadata {
+            conf_state: next_conf_state,
+            index: entry.index,
+            term: entry.term,
+        }
+        env.nodes[id - 1].raw.raft.raft_log.storage.push_history(raft.raftpb.Snapshot { data: .Some(data), metadata: .Some(metadata) })
+    }
+}
+
+priv fn process_ready(mut env: InteractionEnv, id: u64, indent: str) -> () fails { InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    check_node(env, id)?
+    let ready = env.nodes[id - 1].raw.ready()?
+    emit_text(mut env, indent, raft.describe_ready(ready))
+    let asynchronous = env.nodes[id - 1].settings.async_storage_writes
+    if !asynchronous {
+        process_append(mut env, id, ready.hard_state, ready.entries, ready.snapshot)?
+        process_apply(mut env, id, ready.committed_entries)?
+    }
+    for message in move ready.messages.clone() {
+        let to = message.to_id ?? raft.NONE
+        if raft.is_local_msg_target(to) {
+            if !asynchronous {
+                fail InteractionError.Message { message: "unexpected local msg target" }
+            }
+            match message.message_type ?? .MsgHup {
+                .MsgStorageAppend => env.nodes[id - 1].append_work.push(message),
+                .MsgStorageApply => env.nodes[id - 1].apply_work.push(message),
+                _ => fail InteractionError.Message { message: "unexpected local message type" },
+            }
+        } else {
+            env.messages.push(message)
+        }
+    }
+    if !asynchronous {
+        env.nodes[id - 1].raw.advance(ready)?
+    }
+}
+
+priv fn process_append_thread(mut env: InteractionEnv, id: u64, indent: str) -> () fails { InteractionError, raft.LogError } {
+    check_node(env, id)?
+    if env.nodes[id - 1].append_work.is_empty() {
+        emit_line(mut env, indent, "no append work to perform")
+        return
+    }
+    let message = env.nodes[id - 1].append_work[0].clone()
+    env.nodes[id - 1].append_work = env.nodes[id - 1].append_work.slice(1, env.nodes[id - 1].append_work.len())
+    let responses = message.responses.clone()
+    let describing = message.clone()
+    describing.responses = []
+    emit_line(mut env, indent, "Processing:")
+    emit_text(mut env, indent, raft.describe_message(describing))
+    let state = raft.raftpb.HardState {
+        term: message.term,
+        vote: message.vote,
+        commit: message.commit,
+    }
+    process_append(mut env, id, .Some(state), message.entries, message.snapshot)?
+    emit_line(mut env, indent, "Responses:")
+    for response in move responses {
+        emit_text(mut env, indent, raft.describe_message(response))
+        env.messages.push(response)
+    }
+}
+
+priv fn process_apply_thread(mut env: InteractionEnv, id: u64, indent: str) -> () fails { InteractionError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    check_node(env, id)?
+    if env.nodes[id - 1].apply_work.is_empty() {
+        emit_line(mut env, indent, "no apply work to perform")
+        return
+    }
+    let message = env.nodes[id - 1].apply_work[0].clone()
+    env.nodes[id - 1].apply_work = env.nodes[id - 1].apply_work.slice(1, env.nodes[id - 1].apply_work.len())
+    let responses = message.responses.clone()
+    let describing = message.clone()
+    describing.responses = []
+    emit_line(mut env, indent, "Processing:")
+    emit_text(mut env, indent, raft.describe_message(describing))
+    process_apply(mut env, id, message.entries)?
+    emit_line(mut env, indent, "Responses:")
+    for response in move responses {
+        emit_text(mut env, indent, raft.describe_message(response))
+        env.messages.push(response)
+    }
+}
+
+priv fn local_message(message: raft.raftpb.Message) -> bool {
+    let from = message.from_id ?? raft.NONE
+    let to = message.to_id ?? raft.NONE
+    from == to || raft.is_local_msg_target(from) || raft.is_local_msg_target(to)
+}
+
+priv fn deliver_messages(mut env: InteractionEnv, message_type: Option<raft.raftpb.MessageType>, recipients: Vec<Recipient>, indent: str) -> u64 fails { InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError } {
+    let handled: u64 = 0
+    for recipient in recipients {
+        let selected: Vec<raft.raftpb.Message> = []
+        let remainder: Vec<raft.raftpb.Message> = []
+        let pending = std.mem.take(mut env.messages)
+        for message in move pending {
+            let type_matches = if message_type is .Some(expected) {
+                (message.message_type ?? .MsgHup) == expected
+            } else {
+                true
+            }
+            if (message.to_id ?? raft.NONE) == recipient.id && type_matches && !(recipient.drop && local_message(message)) {
+                selected.push(message)
+            } else {
+                remainder.push(message)
+            }
+        }
+        env.messages = remainder
+        handled += selected.len()
+        for message in move selected {
+            if recipient.drop {
+                emit_message(mut env, indent, "dropped: ", message)
+                continue
+            }
+            emit_message(mut env, indent, "", message)
+            check_node(env, recipient.id)?
+            let step_error: str = try {
+                let _ = env.nodes[recipient.id - 1].raw.step(message)?
+                ""
+            } catch {
+                raft.RawNodeError.StepPeerNotFound => "raft: cannot step as peer not found",
+                raft.RawNodeError.StepLocalMessage => "raft: cannot step raft local message",
+                _ => ?
+            }
+            if !step_error.is_empty() {
+                emit_line(mut env, indent, step_error)
+            }
+        }
+    }
+    handled
+}
+
+priv fn has_messages(env: InteractionEnv, id: u64) -> bool {
+    for message in env.messages {
+        if (message.to_id ?? raft.NONE) == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stabilize(mut env: InteractionEnv, ids: Vec<u64>) -> () fails { InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    let selected = if ids.is_empty() {
+        let all: Vec<u64> = []
+        for i in 0..env.nodes.len() {
+            all.push(i + 1)
+        }
+        all
+    } else {
+        ids
+    }
+    for id in selected {
+        check_node(env, id)?
+    }
+    let rounds: u64 = 0
+    while true {
+        let done = true
+        for id in selected {
+            if env.nodes[id - 1].raw.has_ready()? {
+                let header = "> $id handling Ready"
+                emit_line(mut env, "", header)
+                process_ready(mut env, id, "  ")?
+                done = false
+            }
+        }
+        for id in selected {
+            if has_messages(env, id) {
+                let header = "> $id receiving messages"
+                emit_line(mut env, "", header)
+                let _ = deliver_messages(mut env, .None, [Recipient { id, drop: false }], "  ")?
+                done = false
+            }
+        }
+        for id in selected {
+            if !env.nodes[id - 1].append_work.is_empty() {
+                let header = "> $id processing append thread"
+                emit_line(mut env, "", header)
+                while !env.nodes[id - 1].append_work.is_empty() {
+                    process_append_thread(mut env, id, "  ")?
+                }
+                done = false
+            }
+        }
+        for id in selected {
+            if !env.nodes[id - 1].apply_work.is_empty() {
+                let header = "> $id processing apply thread"
+                emit_line(mut env, "", header)
+                while !env.nodes[id - 1].apply_work.is_empty() {
+                    process_apply_thread(mut env, id, "  ")?
+                }
+                done = false
+            }
+        }
+        if done {
+            return
+        }
+        rounds += 1
+        if rounds > 10000 {
+            fail .StabilizationDidNotConverge
+        }
+    }
+}
+
+priv fn raft_log(mut env: InteractionEnv, id: u64) -> () fails { InteractionError, raft.LogError } {
+    check_node(env, id)?
+    let first = env.nodes[id - 1].raw.raft.raft_log.storage.first_index()
+    let last = env.nodes[id - 1].raw.raft.raft_log.storage.last_index()
+    if last < first {
+        let line = "log is empty: first index=$first, last index=$last"
+        emit_line(mut env, "", line)
+        return
+    }
+    let entries = env.nodes[id - 1].raw.raft.raft_log.storage.entries(first, last + 1, std.u64.MAX)?
+    emit_text(mut env, "", raft.describe_entries(entries))
+}
+
+priv fn add_nodes(mut env: InteractionEnv, parts: Vec<str>) -> () fails { InteractionError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let count = parse_u64(part(parts, 1)?)?
+    let voters: Vec<u64> = []
+    for value in argument_values_for(parts, "voters")? {
+        voters.push(parse_u64(value)?)
+    }
+    let learners: Vec<u64> = []
+    for value in argument_values_for(parts, "learners")? {
+        learners.push(parse_u64(value)?)
+    }
+    let index = parse_u64(argument_value(parts, "index", "0")?)?
+    let content = argument_value(parts, "content", "")?
+    let asynchronous = parse_bool(argument_value(parts, "async-storage-writes", "false")?)?
+    let pre_vote = parse_bool(argument_value(parts, "prevote", "false")?)?
+    let check_quorum = parse_bool(argument_value(parts, "checkquorum", "false")?)?
+    let disable_validation = parse_bool(argument_value(parts, "disable-conf-change-validation", "false")?)?
+    let step_down = parse_bool(argument_value(parts, "step-down-on-removal", "false")?)?
+    let max_committed = parse_u64(argument_value(parts, "max-committed-size-per-ready", "0")?)?
+    let inflight = parse_i64(argument_value(parts, "inflight", "2147483647")?)?
+    let read_only = argument_value(parts, "read-only", "safe")?
+    let read_only_option = match read_only {
+        "safe" => raft.ReadOnlyOption.ReadOnlySafe
+        "lease-based" => raft.ReadOnlyOption.ReadOnlyLeaseBased
+        _ => fail InteractionError.Message { message: "invalid read-only option \"$read_only\"" },
+    }
+    let snapshot = raft.raftpb.ensure_snapshot(.Some(raft.raftpb.Snapshot {
+        data: if argument_present(parts, "content") { .Some(std.bytes.of_str(content)) } else { .None },
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters, learners }),
+            index: if argument_present(parts, "index") { .Some(index) } else { .None },
+        }),
+    }))
+    let bootstrap = snapshot != raft.raftpb.ensure_snapshot(.None)
+    if bootstrap && index <= 1 {
+        fail InteractionError.Message { message: "index must be specified as > 1 due to bootstrap" }
+    }
+    if bootstrap {
+        if snapshot.metadata is .Some(metadata) {
+            snapshot.metadata = .Some(raft.raftpb.SnapshotMetadata {
+                conf_state: metadata.conf_state.clone(),
+                index: metadata.index,
+                term: .Some(1),
+            })
+        }
+    }
+    for _ in 0..count {
+        let id = env.nodes.len() + 1
+        let storage = InteractionStorage.new(snapshot.clone(), bootstrap)?
+        if bootstrap {
+            let first = storage.first_index()
+            let expected = index + 1
+            if first != expected {
+                fail InteractionError.Message { message: "failed to establish first index $expected; got $first" }
+            }
+        }
+        let config: raft.Config<InteractionStorage> = raft.Config {
+            id,
+            election_tick: 3,
+            heartbeat_tick: 1,
+            storage: .Some(storage),
+            applied: index,
+            async_storage_writes: asynchronous,
+            max_size_per_msg: std.u64.MAX,
+            max_committed_size_per_ready: max_committed,
+            max_inflight_msgs: inflight,
+            check_quorum,
+            pre_vote,
+            read_only_option,
+            disable_conf_change_validation: disable_validation,
+            step_down_on_removal: step_down,
+            random_seed: 5489,
+        }
+        let raw = raft.RawNode.new(config)?
+        env.nodes.push(InteractionNode {
+            raw,
+            settings: NodeSettings { async_storage_writes: asynchronous, election_tick: 3, heartbeat_tick: 1 },
+        })
+    }
+}
+
+priv fn propose_conf_change(mut env: InteractionEnv, parts: Vec<str>, input: Vec<str>) -> () fails { InteractionError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.raftpb.ConfChangeError } {
+    let id = parse_u64(part(parts, 1)?)?
+    check_node(env, id)?
+    let v1 = parse_bool(argument_value(parts, "v1", "false")?)?
+    let transition_name = argument_value(parts, "transition", "auto")?
+    let transition = match transition_name {
+        "auto" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionAuto
+        "implicit" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionJointImplicit
+        "explicit" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionJointExplicit
+        _ => fail InteractionError.Message { message: "unknown transition $transition_name" },
+    }
+    for i in 2..parts.len() {
+        let key = argument_key(parts[i])
+        if key != "v1" && key != "transition" {
+            fail InteractionError.Message { message: "unknown command $key" }
+        }
+    }
+    let changes = raft.raftpb.conf_changes_from_string(std.text.join(input, "\n"))?
+    let change = if v1 {
+        if changes.len() > 1 || transition != .ConfChangeTransitionAuto {
+            fail InteractionError.Message { message: "v1 conf change can only have one operation and no transition" }
+        }
+        if changes.is_empty() {
+            fail .MalformedArgument
+        }
+        raft.raftpb.ConfChangeI.V1(raft.raftpb.ConfChange {
+            change_type: changes[0].change_type,
+            node_id: changes[0].node_id,
+        })
+    } else {
+        raft.raftpb.ConfChangeI.V2(raft.raftpb.ConfChangeV2 {
+            transition: .Some(transition),
+            changes,
+        })
+    }
+    let _ = env.nodes[id - 1].raw.propose_conf_change(.Some(change))?
+}
+
+priv fn dispatch(mut env: InteractionEnv, case: FixtureCase) -> () fails { InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let parts = split_parts(case.directive)?
+    let command = part(parts, 0)?
+    if command == "_breakpoint" {
+        return
+    } else if command == "add-nodes" {
+        add_nodes(mut env, parts)?
+    } else if command == "campaign" {
+        let id = parse_u64(part(parts, 1)?)?
+        check_node(env, id)?
+        let _ = env.nodes[id - 1].raw.campaign()?
+    } else if command == "compact" {
+        let id = parse_u64(part(parts, 1)?)?
+        let index = parse_u64(part(parts, 2)?)?
+        check_node(env, id)?
+        env.nodes[id - 1].raw.raft.raft_log.storage.compact(index)?
+        raft_log(mut env, id)?
+    } else if command == "deliver-msgs" {
+        let recipients: Vec<Recipient> = []
+        let message_type: Option<raft.raftpb.MessageType> = .None
+        for i in 1..parts.len() {
+            let key = argument_key(parts[i])
+            if equals_index(parts[i]) is .None {
+                recipients.push(Recipient { id: parse_u64(key)?, drop: false })
+            } else if key == "drop" {
+                for value in argument_values(parts[i])? {
+                    recipients.push(Recipient { id: parse_u64(value)?, drop: true })
+                }
+            } else if key == "type" {
+                let name = argument_value(parts, "type", "")?
+                message_type = message_type_named(name)
+                if message_type is .None {
+                    fail InteractionError.Message { message: "unknown message type $name" }
+                }
+            }
+        }
+        let handled = deliver_messages(mut env, message_type, recipients, "")?
+        if handled == 0 {
+            emit_line(mut env, "", "no messages")
+        }
+    } else if command == "process-ready" || command == "process-append-thread" || command == "process-apply-thread" {
+        let ids = positional_ids(parts)?
+        for id in ids {
+            check_node(env, id)?
+            let multiple = positional_ids(parts)?.len() > 1
+            if multiple {
+                let action = if command == "process-ready" { "handling Ready" } else if command == "process-append-thread" { "processing append thread" } else { "processing apply thread" }
+                let header = "> $id $action"
+                emit_line(mut env, "", header)
+            }
+            let indent = if multiple { "  " } else { "" }
+            if command == "process-ready" {
+                process_ready(mut env, id, indent)?
+            } else if command == "process-append-thread" {
+                process_append_thread(mut env, id, indent)?
+            } else {
+                process_apply_thread(mut env, id, indent)?
+            }
+        }
+    } else if command == "log-level" {
+        let level = lower(argument_key(part(parts, 1)?))
+        if level != "debug" && level != "info" && level != "warn" && level != "error" && level != "fatal" && level != "none" {
+            fail InteractionError.Message { message: "invalid log level $level" }
+        }
+        env.quiet = level == "none"
+    } else if command == "raft-log" {
+        let id = parse_u64(part(parts, 1)?)?
+        raft_log(mut env, id)?
+    } else if command == "raft-state" {
+        for i in 0..env.nodes.len() {
+            let status = env.nodes[i].raw.status()
+            let id = status.basic.id
+            let voter = status.config.voters.ids().contains(id)
+            let voter_status = if voter { "(Voter)" } else { "(Non-Voter)" }
+            let state = raft.state_type_string(status.basic.soft_state.raft_state)
+            let term = status.basic.hard_state.term ?? 0
+            let lead = status.basic.soft_state.lead
+            let line = "$id: $state $voter_status Term:$term Lead:$lead"
+            emit_line(mut env, "", line)
+        }
+    } else if command == "set-randomized-election-timeout" {
+        let id = parse_u64(part(parts, 1)?)?
+        let timeout = parse_u64(argument_value(parts, "timeout", "0")?)?
+        check_node(env, id)?
+        if timeout == 0 {
+            fail .MalformedArgument
+        }
+        env.nodes[id - 1].raw.raft.randomized_election_timeout = timeout
+    } else if command == "stabilize" {
+        let old_quiet = env.quiet
+        if argument_present(parts, "log-level") {
+            let level = lower(argument_value(parts, "log-level", "info")?)
+            env.quiet = level == "none"
+        }
+        defer { env.quiet = old_quiet }
+        stabilize(mut env, positional_ids(parts)?)?
+    } else if command == "status" {
+        let id = parse_u64(part(parts, 1)?)?
+        check_node(env, id)?
+        let status = env.nodes[id - 1].raw.status()
+        let text = raft.tracker.progress_map_string(status.progress)?
+        emit_text(mut env, "", text)
+    } else if command == "tick-election" || command == "tick-heartbeat" {
+        let id = parse_u64(part(parts, 1)?)?
+        check_node(env, id)?
+        let count = if command == "tick-election" { env.nodes[id - 1].settings.election_tick } else { env.nodes[id - 1].settings.heartbeat_tick }
+        for _ in 0..count {
+            let _ = env.nodes[id - 1].raw.tick()?
+        }
+    } else if command == "transfer-leadership" {
+        let from = parse_u64(argument_value(parts, "from", "0")?)?
+        let to = parse_u64(argument_value(parts, "to", "0")?)?
+        check_node(env, from)?
+        check_node(env, to)?
+        let _ = env.nodes[from - 1].raw.transfer_leader(to)
+    } else if command == "forget-leader" {
+        let id = parse_u64(part(parts, 1)?)?
+        check_node(env, id)?
+        let outcome: Option<raft.StepOutcome> = try {
+            env.nodes[id - 1].raw.forget_leader()?
+        }
+        if outcome is .None {
+            return
+        }
+    } else if command == "send-snapshot" {
+        let from = parse_u64(part(parts, 1)?)?
+        let to = parse_u64(part(parts, 2)?)?
+        check_node(env, from)?
+        check_node(env, to)?
+        let snapshot = env.nodes[from - 1].raw.raft.raft_log.storage.snapshot()
+        let status = env.nodes[from - 1].raw.basic_status()
+        let message = raft.raftpb.Message {
+            message_type: .Some(.MsgSnap),
+            term: status.hard_state.term,
+            from_id: .Some(from),
+            to_id: .Some(to),
+            snapshot: .Some(snapshot),
+        }
+        env.messages.push(message.clone())
+        emit_message(mut env, "", "", message)
+    } else if command == "propose" {
+        let id = parse_u64(part(parts, 1)?)?
+        let data = part(parts, 2)?
+        check_node(env, id)?
+        let dropped = try {
+            let _ = env.nodes[id - 1].raw.propose(std.bytes.of_str(data))?
+            false
+        } catch {
+            raft.RaftError.ProposalDropped => true,
+            _ => ?
+        }
+        if dropped {
+            emit_line(mut env, "", "raft proposal dropped")
+        }
+    } else if command == "propose-conf-change" {
+        propose_conf_change(mut env, parts, case.input)?
+    } else if command == "report-unreachable" {
+        let ids = positional_ids(parts)?
+        if ids.len() != 2 {
+            fail InteractionError.Message { message: "must specify exactly two node indexes: node on which to report, and reported node" }
+        }
+        check_node(env, ids[0])?
+        check_node(env, ids[1])?
+        let _ = env.nodes[ids[0] - 1].raw.report_unreachable(ids[1])
+    } else {
+        fail .UnknownCommand { command }
+    }
+}
+
+priv fn execute_case(mut env: InteractionEnv, case: FixtureCase) -> str fails { InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    env.output = []
+    dispatch(mut env, case)?
+    if env.quiet || env.output.is_empty() {
+        "ok"
+    } else {
+        std.text.join(env.output, "\n")
+    }
+}

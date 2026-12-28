@@ -1,0 +1,103 @@
+schema=bloody-raft-m1-v1
+scenario=core
+seed=0
+entry-type value=0 string=EntryNormal
+entry-type value=1 string=EntryConfChange
+entry-type value=2 string=EntryConfChangeV2
+entry-type value=99 string=99
+entry-type value=-1 string=-1
+message-type value=0 string=MsgHup
+message-type value=1 string=MsgBeat
+message-type value=2 string=MsgProp
+message-type value=3 string=MsgApp
+message-type value=4 string=MsgAppResp
+message-type value=5 string=MsgVote
+message-type value=6 string=MsgVoteResp
+message-type value=7 string=MsgSnap
+message-type value=8 string=MsgHeartbeat
+message-type value=9 string=MsgHeartbeatResp
+message-type value=10 string=MsgUnreachable
+message-type value=11 string=MsgSnapStatus
+message-type value=12 string=MsgCheckQuorum
+message-type value=13 string=MsgTransferLeader
+message-type value=14 string=MsgTimeoutNow
+message-type value=15 string=MsgReadIndex
+message-type value=16 string=MsgReadIndexResp
+message-type value=17 string=MsgPreVote
+message-type value=18 string=MsgPreVoteResp
+message-type value=19 string=MsgStorageAppend
+message-type value=20 string=MsgStorageAppendResp
+message-type value=21 string=MsgStorageApply
+message-type value=22 string=MsgStorageApplyResp
+message-type value=23 string=MsgForgetLeader
+message-type value=99 string=99
+message-type value=-1 string=-1
+transition value=0 string=ConfChangeTransitionAuto
+transition value=1 string=ConfChangeTransitionJointImplicit
+transition value=2 string=ConfChangeTransitionJointExplicit
+transition value=99 string=99
+change-type value=0 string=ConfChangeAddNode
+change-type value=1 string=ConfChangeRemoveNode
+change-type value=2 string=ConfChangeUpdateNode
+change-type value=3 string=ConfChangeAddLearnerNode
+change-type value=99 string=99
+change-type value=-2 string=-2
+entry-default term=0 index=0 type=EntryNormal term-present=false index-present=false type-present=false data=0
+entry-explicit-zero term=0 index=0 type=EntryNormal term-present=true index-present=true type-present=true data=0
+confchange-v1-default transition-present=false changes=1 type=ConfChangeAddNode node=0 type-present=true node-present=true context=
+confchange-v1-values transition-present=false changes=1 type=ConfChangeAddLearnerNode node=7 type-present=true node-present=true context=1,2,3
+confchange-interface v1-ok=true v1-equal=true v2-changes=1
+confchange-interface v2-as-v1=false v2-equal=true
+parse label=valid ok=true changes=v1 l2 r3 u4 count=4
+parse label=empty ok=true changes= count=0
+parse label=maximum ok=true changes=v18446744073709551615 count=1
+parse label=short ok=false error=unknown token v
+parse label=operation ok=false error=unknown input: x1
+parse label=syntax ok=false error=strconv.ParseUint: parsing "abc": invalid syntax
+parse label=overflow ok=false error=strconv.ParseUint: parsing "18446744073709551616": value out of range
+parse label=double-space ok=false error="unknown token "
+format-default changes=v0
+format-unknown changes=unknown2
+enter label=default error=false auto=false joint=false
+enter label=auto-one error=false auto=false joint=false
+enter label=auto-two error=false auto=true joint=true
+enter label=implicit-empty error=false auto=true joint=true
+enter label=explicit-empty error=false auto=false joint=true
+enter label=unknown-empty error=true
+leave label=default value=true
+leave label=auto value=true
+leave label=context value=true
+leave label=one value=false
+leave label=implicit value=false
+leave label=explicit value=false
+leave label=two value=false
+leave label=unknown value=false
+equivalent label=reordered ok=true
+equivalent-inputs-unchanged=true
+equivalent label=empty-slices ok=true
+equivalent label=voters-mismatch ok=false
+equivalent label=learners-mismatch ok=false
+equivalent label=auto-leave ok=false
+equivalent label=auto-false ok=true
+equivalent label=nil-left ok=false error=cannot compare ConfState: nil input (left=true, right=false)
+equivalent label=nil-right ok=false error=cannot compare ConfState: nil input (left=false, right=true)
+equivalent label=nil-both ok=false error=cannot compare ConfState: nil input (left=true, right=true)
+ensure-confstate auto=false auto-present=true voters=0
+ensure-metadata index=0 term=0 index-present=true term-present=true confstate-present=true auto=false
+ensure-snapshot metadata-present=true index=0 term=0 confstate-present=true data=0
+hard-state-empty label=nil value=true
+hard-state-empty label=empty value=true
+hard-state-empty label=zeros value=true
+hard-state-empty label=term value=false
+hard-state-empty label=vote value=false
+hard-state-empty label=commit value=false
+snapshot-empty label=nil value=true
+snapshot-empty label=empty value=true
+snapshot-empty label=metadata-empty value=true
+snapshot-empty label=zero-with-data value=true
+snapshot-empty label=nonzero value=false
+logslice label=empty valid=true leader-term=0 prev-index=0 prev-term=0 last-index=0 last-entry-index=0 last-entry-term=0
+logslice label=valid valid=true leader-term=2 prev-index=1 prev-term=1 last-index=4 last-entry-index=4 last-entry-term=2
+logslice label=gap valid=false error=leader term 10: entries {term:2 index:13} and {term:2 index:15} not consistent
+logslice label=regression valid=false error=leader term 10: entries {term:2 index:13} and {term:1 index:14} not consistent
+logslice label=newer valid=false error=leader term 10: entry {term:11 index:123} has a newer term

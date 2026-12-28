@@ -1,0 +1,7 @@
+Java: openjdk version "21.0.13.1" 2026-11-17
+OpenJDK Runtime Environment (build 21.0.13.1+2-1-deb13u1-Debian)
+OpenJDK 64-Bit Server VM (build 21.0.13.1+2-1-deb13u1-Debian, mixed mode, sharing)
+Workers: 4
+b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  /workspace/github__entangled90__bloody-raft/reference/tools/tla2tools.jar
+60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8  /workspace/github__entangled90__bloody-raft/reference/tools/CommunityModules-deps.jar
+Command: java -XX:+UseParallelGC -cp /workspace/github__entangled90__bloody-raft/reference/tools/tla2tools.jar:/workspace/github__entangled90__bloody-raft/reference/tools/CommunityModules-deps.jar tlc2.TLC -config MCetcdraft.cfg MCetcdraft.tla -lncheck final -metadir /workspace/github__entangled90__bloody-raft/reference/tla-baseline/states -fpmem 0.9 -workers 4

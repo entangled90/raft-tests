@@ -1,0 +1,232 @@
+namespace raft.m5_oracle
+
+@derive(Copy, Eq)
+pub enum M5OracleError {
+    UnknownScenario
+}
+
+impl std.Show for M5OracleError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .UnknownScenario => out.push("unknown scenario; expected fixture or seeded")
+        }
+    }
+}
+
+priv fn vec_string(values: Vec<u64>) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let value = values[i]
+        out.push("$value")
+    }
+    out.push("]")
+    out
+}
+
+priv fn conf_state_canonical(state: raft.raftpb.ConfState) -> str {
+    let voters = vec_string(state.voters)
+    let outgoing = vec_string(state.voters_outgoing)
+    let learners = vec_string(state.learners)
+    let learners_next = vec_string(state.learners_next)
+    let auto_leave = if state.auto_leave is .Some(value) { "Some($value)" } else { "None" }
+    "conf_state=voters=$voters voters_outgoing=$outgoing learners=$learners learners_next=$learners_next auto_leave=$auto_leave"
+}
+
+priv fn escape(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let byte = value.byte(i)
+        if byte >= 128 {
+            let decoded = std.text.decode_char(value, i)
+            let end = i + decoded.len
+            out.push(value[i..end].clone())
+            i = end
+            continue
+        }
+        if byte == 92 {
+            out.push("\\\\")
+        } else if byte == 10 {
+            out.push("\\n")
+        } else if byte == 13 {
+            out.push("\\r")
+        } else if byte == 9 {
+            out.push("\\t")
+        } else if byte == 34 {
+            out.push("\\\"")
+        } else if byte < 128 {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    out
+}
+
+priv struct OperationOutput {
+    directive: str
+    input: str
+    error: str
+    output: str
+}
+
+priv fn emit(mut out: str, ordinal: u64, operation: OperationOutput, changer: raft.confchange.Changer) {
+    let escaped_directive = escape(operation.directive)
+    let escaped_input = escape(operation.input)
+    let escaped_error = escape(operation.error)
+    let escaped_output = escape(operation.output)
+    out.push("op=$ordinal directive=$escaped_directive input=$escaped_input error=$escaped_error\n")
+    let conf_state = conf_state_canonical(changer.tracker.conf_state())
+    out.push("$conf_state\n")
+    let tracker = raft.tracker.tracker_canonical(changer.tracker)
+    out.push("tracker=$tracker\n")
+    let quorum = changer.tracker.config.voters.string()
+    let committed = changer.tracker.committed()
+    out.push("quorum=$quorum committed=$committed\n")
+    out.push("output=$escaped_output\n")
+}
+
+pub fn run_fixture(name: str, text: str) -> str fails { raft.quorum_fixture.FixtureError, raft.raftpb.ConfChangeError, raft.tracker.TrackerError } {
+    let cases = raft.quorum_fixture.parse_fixture(text)?
+    let out = "schema=bloody-raft-m5-v1\nscenario=fixture\nfixture=$name\nseed=0\n"
+    let changer = raft.m5_driver.make_changer(0)
+    for i in 0..cases.len() {
+        let case = cases[i]
+        let input = std.text.join(case.input, " ")
+        let (error, output) = raft.m5_driver.execute_command(mut changer, case.directive, case.input)?
+        emit(mut out, i + 1, OperationOutput { directive: case.directive, input, error, output }, changer)
+    }
+    out
+}
+
+priv fn random_changes(mut random: u64, maximum: u64, allow_empty: bool) -> Vec<raft.raftpb.ConfChangeSingle> {
+    let changes: Vec<raft.raftpb.ConfChangeSingle> = []
+    let count = if allow_empty { raft.deterministic.next(mut random) % (maximum + 1) } else { 1 + raft.deterministic.next(mut random) % maximum }
+    for _ in 0..count {
+        let id = raft.deterministic.next(mut random) % 13
+        let raw = (raft.deterministic.next(mut random) % 4).to_i32()
+        changes.push(raft.raftpb.ConfChangeSingle {
+            change_type: .Some(raft.raftpb.conf_change_type_from_number(raw)),
+            node_id: .Some(id),
+        })
+    }
+    changes
+}
+
+pub fn seeded_scenario() -> str {
+    let out = "schema=bloody-raft-m5-v1\nscenario=seeded\nseed=5489\n"
+    let random: u64 = 5489
+    let ordinal: u64 = 0
+    let simple = raft.m5_driver.make_changer(0)
+    for _ in 0..24 {
+        let changes = random_changes(mut random, 3, false)
+        let input = raft.confchange.describe(changes)
+        let outcome = raft.m5_driver.apply_operation(mut simple, .Simple, changes)
+        simple.last_index += 1
+        ordinal += 1
+        let output = if outcome.0 { "ok" } else { outcome.1.clone() }
+        emit(mut out, ordinal, OperationOutput { directive: "simple", input, error: outcome.1, output }, simple)
+    }
+    let joint = raft.m5_driver.make_changer(0)
+    for _ in 0..24 {
+        let selector = raft.deterministic.next(mut random) % 3
+        let command = if selector == 0 { "simple" } else if selector == 1 { "enter-joint" } else { "leave-joint" }
+        let changes = if command == "leave-joint" { [] } else { random_changes(mut random, 3, true) }
+        let auto_leave = raft.deterministic.next(mut random) % 2 == 1
+        let directive: raft.m5_driver.Directive = if selector == 0 {
+            .Simple
+        } else if selector == 1 {
+            .EnterJoint { auto_leave }
+        } else {
+            .LeaveJoint
+        }
+        let input = raft.confchange.describe(changes)
+        let outcome = raft.m5_driver.apply_operation(mut joint, directive, changes)
+        joint.last_index += 1
+        ordinal += 1
+        let output = if outcome.0 { "ok" } else { outcome.1.clone() }
+        emit(mut out, ordinal, OperationOutput { directive: command, input, error: outcome.1, output }, joint)
+    }
+    for _ in 0..64 {
+        let state = raft.m5_driver.random_conf_state(mut random)
+        let input = conf_state_canonical(state)
+        let changer = raft.m5_driver.make_changer(10)
+        let outcome: (bool, str) = try {
+            let (config, progress) = raft.confchange.restore(changer, state)?
+            changer.commit(move config, move progress)
+            (true, "")
+        } catch {
+            failure => (false, std.text.show(failure))
+        }
+        ordinal += 1
+        let output = if outcome.0 { "ok" } else { outcome.1.clone() }
+        emit(mut out, ordinal, OperationOutput { directive: "restore", input, error: outcome.1, output }, changer)
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "seeded" {
+        let output = seeded_scenario()
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output))?
+            return 0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: I/O failure")
+                return 1u8
+            }
+        }
+    }
+    if args.len() == 3 && args[0] == "fixture" {
+        let text = try {
+            std.sys.Fs.read_text(args[2].clone())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: I/O failure")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: fixture is not UTF-8")
+                return 1u8
+            }
+        }
+        let output = try {
+            run_fixture(args[1].clone(), text)?
+        } catch {
+            raft.quorum_fixture.FixtureError.MissingDirective | raft.quorum_fixture.FixtureError.MissingSeparator |
+            raft.quorum_fixture.FixtureError.UnsupportedCommand | raft.quorum_fixture.FixtureError.MalformedArgument |
+            raft.quorum_fixture.FixtureError.UnknownArgument | raft.quorum_fixture.FixtureError.InputLengthMismatch |
+            raft.quorum_fixture.FixtureError.ZeroIndex | raft.quorum_fixture.FixtureError.InvalidVote |
+            raft.quorum_fixture.FixtureError.UnexpectedInput => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: invalid fixture")
+                return 1u8
+            }
+            raft.raftpb.ConfChangeError.UnknownToken { .. } | raft.raftpb.ConfChangeError.UnknownOperation { .. } |
+            raft.raftpb.ConfChangeError.InvalidNodeId { .. } | raft.raftpb.ConfChangeError.UnknownTransition { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: invalid change")
+                return 1u8
+            }
+            raft.tracker.TrackerError.InflightsFull | raft.tracker.TrackerError.UnhandledState { .. } |
+            raft.tracker.TrackerError.UnexpectedState | raft.tracker.TrackerError.InvalidStateType { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: tracker failure")
+                return 1u8
+            }
+        }
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output))?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-m5-oracle: I/O failure")
+                1u8
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("usage: blood-m5-oracle seeded | fixture NAME PATH")
+        2u8
+    }
+}

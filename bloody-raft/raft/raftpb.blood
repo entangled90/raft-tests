@@ -1,0 +1,579 @@
+namespace raft.raftpb
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum EntryType {
+    EntryNormal
+    EntryConfChange
+    EntryConfChangeV2
+    Unknown { value: i32 }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum MessageType {
+    MsgHup
+    MsgBeat
+    MsgProp
+    MsgApp
+    MsgAppResp
+    MsgVote
+    MsgVoteResp
+    MsgSnap
+    MsgHeartbeat
+    MsgHeartbeatResp
+    MsgUnreachable
+    MsgSnapStatus
+    MsgCheckQuorum
+    MsgTransferLeader
+    MsgTimeoutNow
+    MsgReadIndex
+    MsgReadIndexResp
+    MsgPreVote
+    MsgPreVoteResp
+    MsgStorageAppend
+    MsgStorageAppendResp
+    MsgStorageApply
+    MsgStorageApplyResp
+    MsgForgetLeader
+    Unknown { value: i32 }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum ConfChangeTransition {
+    ConfChangeTransitionAuto
+    ConfChangeTransitionJointImplicit
+    ConfChangeTransitionJointExplicit
+    Unknown { value: i32 }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum ConfChangeType {
+    ConfChangeAddNode
+    ConfChangeRemoveNode
+    ConfChangeUpdateNode
+    ConfChangeAddLearnerNode
+    Unknown { value: i32 }
+}
+
+pub fn entry_type_number(value: EntryType) -> i32 {
+    match value {
+        .EntryNormal => 0
+        .EntryConfChange => 1
+        .EntryConfChangeV2 => 2
+        .Unknown { value: raw } => raw
+    }
+}
+
+pub fn entry_type_from_number(raw: i32) -> EntryType {
+    match raw {
+        0 => .EntryNormal
+        1 => .EntryConfChange
+        2 => .EntryConfChangeV2
+        _ => .Unknown { value: raw }
+    }
+}
+
+pub fn entry_type_string(value: EntryType) -> str {
+    match value {
+        .EntryNormal => "EntryNormal"
+        .EntryConfChange => "EntryConfChange"
+        .EntryConfChangeV2 => "EntryConfChangeV2"
+        .Unknown { value: raw } => std.text.show(raw)
+    }
+}
+
+impl std.Show for EntryType {
+    fn show(value: Self, mut out: str) {
+        out.push(entry_type_string(value))
+    }
+}
+
+pub fn message_type_number(value: MessageType) -> i32 {
+    match value {
+        .MsgHup => 0
+        .MsgBeat => 1
+        .MsgProp => 2
+        .MsgApp => 3
+        .MsgAppResp => 4
+        .MsgVote => 5
+        .MsgVoteResp => 6
+        .MsgSnap => 7
+        .MsgHeartbeat => 8
+        .MsgHeartbeatResp => 9
+        .MsgUnreachable => 10
+        .MsgSnapStatus => 11
+        .MsgCheckQuorum => 12
+        .MsgTransferLeader => 13
+        .MsgTimeoutNow => 14
+        .MsgReadIndex => 15
+        .MsgReadIndexResp => 16
+        .MsgPreVote => 17
+        .MsgPreVoteResp => 18
+        .MsgStorageAppend => 19
+        .MsgStorageAppendResp => 20
+        .MsgStorageApply => 21
+        .MsgStorageApplyResp => 22
+        .MsgForgetLeader => 23
+        .Unknown { value: raw } => raw
+    }
+}
+
+pub fn message_type_from_number(raw: i32) -> MessageType {
+    match raw {
+        0 => .MsgHup
+        1 => .MsgBeat
+        2 => .MsgProp
+        3 => .MsgApp
+        4 => .MsgAppResp
+        5 => .MsgVote
+        6 => .MsgVoteResp
+        7 => .MsgSnap
+        8 => .MsgHeartbeat
+        9 => .MsgHeartbeatResp
+        10 => .MsgUnreachable
+        11 => .MsgSnapStatus
+        12 => .MsgCheckQuorum
+        13 => .MsgTransferLeader
+        14 => .MsgTimeoutNow
+        15 => .MsgReadIndex
+        16 => .MsgReadIndexResp
+        17 => .MsgPreVote
+        18 => .MsgPreVoteResp
+        19 => .MsgStorageAppend
+        20 => .MsgStorageAppendResp
+        21 => .MsgStorageApply
+        22 => .MsgStorageApplyResp
+        23 => .MsgForgetLeader
+        _ => .Unknown { value: raw }
+    }
+}
+
+pub fn message_type_string(value: MessageType) -> str {
+    match value {
+        .MsgHup => "MsgHup"
+        .MsgBeat => "MsgBeat"
+        .MsgProp => "MsgProp"
+        .MsgApp => "MsgApp"
+        .MsgAppResp => "MsgAppResp"
+        .MsgVote => "MsgVote"
+        .MsgVoteResp => "MsgVoteResp"
+        .MsgSnap => "MsgSnap"
+        .MsgHeartbeat => "MsgHeartbeat"
+        .MsgHeartbeatResp => "MsgHeartbeatResp"
+        .MsgUnreachable => "MsgUnreachable"
+        .MsgSnapStatus => "MsgSnapStatus"
+        .MsgCheckQuorum => "MsgCheckQuorum"
+        .MsgTransferLeader => "MsgTransferLeader"
+        .MsgTimeoutNow => "MsgTimeoutNow"
+        .MsgReadIndex => "MsgReadIndex"
+        .MsgReadIndexResp => "MsgReadIndexResp"
+        .MsgPreVote => "MsgPreVote"
+        .MsgPreVoteResp => "MsgPreVoteResp"
+        .MsgStorageAppend => "MsgStorageAppend"
+        .MsgStorageAppendResp => "MsgStorageAppendResp"
+        .MsgStorageApply => "MsgStorageApply"
+        .MsgStorageApplyResp => "MsgStorageApplyResp"
+        .MsgForgetLeader => "MsgForgetLeader"
+        .Unknown { value: raw } => std.text.show(raw)
+    }
+}
+
+impl std.Show for MessageType {
+    fn show(value: Self, mut out: str) {
+        out.push(message_type_string(value))
+    }
+}
+
+pub fn conf_change_transition_number(value: ConfChangeTransition) -> i32 {
+    match value {
+        .ConfChangeTransitionAuto => 0
+        .ConfChangeTransitionJointImplicit => 1
+        .ConfChangeTransitionJointExplicit => 2
+        .Unknown { value: raw } => raw
+    }
+}
+
+pub fn conf_change_transition_from_number(raw: i32) -> ConfChangeTransition {
+    match raw {
+        0 => .ConfChangeTransitionAuto
+        1 => .ConfChangeTransitionJointImplicit
+        2 => .ConfChangeTransitionJointExplicit
+        _ => .Unknown { value: raw }
+    }
+}
+
+pub fn conf_change_transition_string(value: ConfChangeTransition) -> str {
+    match value {
+        .ConfChangeTransitionAuto => "ConfChangeTransitionAuto"
+        .ConfChangeTransitionJointImplicit => "ConfChangeTransitionJointImplicit"
+        .ConfChangeTransitionJointExplicit => "ConfChangeTransitionJointExplicit"
+        .Unknown { value: raw } => std.text.show(raw)
+    }
+}
+
+impl std.Show for ConfChangeTransition {
+    fn show(value: Self, mut out: str) {
+        out.push(conf_change_transition_string(value))
+    }
+}
+
+pub fn conf_change_type_number(value: ConfChangeType) -> i32 {
+    match value {
+        .ConfChangeAddNode => 0
+        .ConfChangeRemoveNode => 1
+        .ConfChangeUpdateNode => 2
+        .ConfChangeAddLearnerNode => 3
+        .Unknown { value: raw } => raw
+    }
+}
+
+pub fn conf_change_type_from_number(raw: i32) -> ConfChangeType {
+    match raw {
+        0 => .ConfChangeAddNode
+        1 => .ConfChangeRemoveNode
+        2 => .ConfChangeUpdateNode
+        3 => .ConfChangeAddLearnerNode
+        _ => .Unknown { value: raw }
+    }
+}
+
+pub fn conf_change_type_string(value: ConfChangeType) -> str {
+    match value {
+        .ConfChangeAddNode => "ConfChangeAddNode"
+        .ConfChangeRemoveNode => "ConfChangeRemoveNode"
+        .ConfChangeUpdateNode => "ConfChangeUpdateNode"
+        .ConfChangeAddLearnerNode => "ConfChangeAddLearnerNode"
+        .Unknown { value: raw } => std.text.show(raw)
+    }
+}
+
+impl std.Show for ConfChangeType {
+    fn show(value: Self, mut out: str) {
+        out.push(conf_change_type_string(value))
+    }
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub term: Option<u64> = .None
+    pub index: Option<u64> = .None
+    pub entry_type: Option<EntryType> = .None
+    pub data: Option<Vec<u8>> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct ConfState {
+    pub voters: Vec<u64> = []
+    pub learners: Vec<u64> = []
+    pub voters_outgoing: Vec<u64> = []
+    pub learners_next: Vec<u64> = []
+    pub auto_leave: Option<bool> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct SnapshotMetadata {
+    pub conf_state: Option<ConfState> = .None
+    pub index: Option<u64> = .None
+    pub term: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub data: Option<Vec<u8>> = .None
+    pub metadata: Option<SnapshotMetadata> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct Message {
+    pub message_type: Option<MessageType> = .None
+    pub to_id: Option<u64> = .None
+    pub from_id: Option<u64> = .None
+    pub term: Option<u64> = .None
+    pub log_term: Option<u64> = .None
+    pub index: Option<u64> = .None
+    pub entries: Vec<Entry> = []
+    pub commit: Option<u64> = .None
+    pub vote: Option<u64> = .None
+    pub snapshot: Option<Snapshot> = .None
+    pub reject: Option<bool> = .None
+    pub reject_hint: Option<u64> = .None
+    pub context: Option<Vec<u8>> = .None
+    pub responses: Vec<Message> = []
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct HardState {
+    pub term: Option<u64> = .None
+    pub vote: Option<u64> = .None
+    pub commit: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct ConfChange {
+    pub change_type: Option<ConfChangeType> = .None
+    pub node_id: Option<u64> = .None
+    pub context: Option<Vec<u8>> = .None
+    pub id: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct ConfChangeSingle {
+    pub change_type: Option<ConfChangeType> = .None
+    pub node_id: Option<u64> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub struct ConfChangeV2 {
+    pub transition: Option<ConfChangeTransition> = .None
+    pub changes: Vec<ConfChangeSingle> = []
+    pub context: Option<Vec<u8>> = .None
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty()
+}
+
+@derive(Eq)
+pub enum ConfChangeI {
+    V1(ConfChange)
+    V2(ConfChangeV2)
+}
+
+@derive(Eq)
+pub enum ConfChangeError {
+    UnknownToken { token: str }
+    UnknownOperation { token: str }
+    InvalidNodeId { token: str, reason: str }
+    UnknownTransition { value: i32 }
+}
+
+impl std.Show for ConfChangeError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .UnknownToken { token } => out.push("unknown token $token"),
+            .UnknownOperation { token } => out.push("unknown input: $token"),
+            .InvalidNodeId { token, reason } => {
+                let quoted = go_quote(token)
+                out.push("strconv.ParseUint: parsing $quoted: $reason")
+            }
+            .UnknownTransition { value } => out.push("unknown transition: $value"),
+        }
+    }
+}
+
+@derive(Eq)
+pub enum ConfStateError {
+    NilInput { left_nil: bool, right_nil: bool }
+    NotEquivalent { left: ConfState, right: ConfState }
+}
+
+impl std.Show for ConfStateError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .NilInput { left_nil, right_nil } => out.push("cannot compare ConfState: nil input (left=$left_nil, right=$right_nil)"),
+            .NotEquivalent { .. } => out.push("ConfStates not equivalent after sorting"),
+        }
+    }
+}
+
+pub fn conf_change_v1_as_v2(move change: ConfChange) -> ConfChangeV2 {
+    ConfChangeV2 {
+        transition: .None,
+        changes: [ConfChangeSingle {
+            change_type: .Some(change.change_type ?? .ConfChangeAddNode),
+            node_id: .Some(change.node_id ?? 0),
+        }],
+        context: change.context,
+    }
+}
+
+pub fn conf_change_as_v2(move change: ConfChangeI) -> ConfChangeV2 {
+    match change {
+        .V1(value) => conf_change_v1_as_v2(value),
+        .V2(value) => value,
+    }
+}
+
+pub fn conf_change_as_v1(move change: ConfChangeI) -> Option<ConfChange> {
+    match change {
+        .V1(value) => .Some(value),
+        .V2(_) => .None,
+    }
+}
+
+pub fn conf_change_enter_joint(change: ConfChangeV2) -> (bool, bool) fails { ConfChangeError } {
+    let transition = change.transition ?? .ConfChangeTransitionAuto
+    if transition != .ConfChangeTransitionAuto || change.changes.len() > 1 {
+        let auto_leave = match transition {
+            .ConfChangeTransitionAuto => true
+            .ConfChangeTransitionJointImplicit => true
+            .ConfChangeTransitionJointExplicit => false
+            .Unknown { value: raw } => fail .UnknownTransition { value: raw }
+        }
+        return (auto_leave, true)
+    }
+    (false, false)
+}
+
+pub fn conf_change_leave_joint(change: ConfChangeV2) -> bool {
+    (change.transition ?? .ConfChangeTransitionAuto) == .ConfChangeTransitionAuto && change.changes.is_empty()
+}
+
+pub fn conf_changes_from_string(input: str) -> Vec<ConfChangeSingle> fails { ConfChangeError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let changes: Vec<ConfChangeSingle> = []
+    for token in trimmed.split(" ") {
+        if token.len() < 2 {
+            fail .UnknownToken { token: token.clone() }
+        }
+        let change_type = match token.byte(0) {
+            'v' => ConfChangeType.ConfChangeAddNode
+            'l' => ConfChangeType.ConfChangeAddLearnerNode
+            'r' => ConfChangeType.ConfChangeRemoveNode
+            'u' => ConfChangeType.ConfChangeUpdateNode
+            _ => fail .UnknownOperation { token: token.clone() }
+        }
+        let raw = token[1..].clone()
+        let node_id = parse_go_u64(raw)?
+        changes.push(ConfChangeSingle { change_type: .Some(change_type), node_id: .Some(node_id) })
+    }
+    changes
+}
+
+priv fn go_quote(value: str) -> str {
+    let out = "\""
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    while i < value.len() {
+        let byte = value.byte(i)
+        if byte < 128 {
+            if byte == 34 {
+                out.push("\\\"")
+            } else if byte == 92 {
+                out.push("\\\\")
+            } else if byte >= 32 && byte <= 126 {
+                out.push_byte(byte)
+            } else {
+                match byte {
+                    7 => out.push("\\a"),
+                    8 => out.push("\\b"),
+                    9 => out.push("\\t"),
+                    10 => out.push("\\n"),
+                    11 => out.push("\\v"),
+                    12 => out.push("\\f"),
+                    13 => out.push("\\r"),
+                    _ => {
+                        out.push("\\x")
+                        out.push(std.text.from_scalar(hex.byte((byte >> 4).to_u64()).to_u32()))
+                        out.push(std.text.from_scalar(hex.byte((byte & 15).to_u64()).to_u32()))
+                    }
+                }
+            }
+            i += 1
+        } else {
+            let decoded = std.text.decode_char(value, i)
+            let end = i + decoded.len
+            out.push(value[i..end].clone())
+            i = end
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn parse_go_u64(raw: str) -> u64 fails { ConfChangeError } {
+    if raw.is_empty() {
+        fail .InvalidNodeId { token: raw.clone(), reason: "invalid syntax" }
+    }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte < 48 || byte > 57 {
+            fail .InvalidNodeId { token: raw.clone(), reason: "invalid syntax" }
+        }
+        let digit = (byte - 48).to_u64()
+        if value > 1844674407370955161u64 || (value == 1844674407370955161u64 && digit > 5) {
+            fail .InvalidNodeId { token: raw.clone(), reason: "value out of range" }
+        }
+        value = value * 10 + digit
+    }
+    value
+}
+
+pub fn conf_changes_to_string(changes: Vec<ConfChangeSingle>) -> str {
+    let out = ""
+    for i in 0..changes.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        let change = changes[i]
+        let change_type = change.change_type ?? .ConfChangeAddNode
+        match change_type {
+            .ConfChangeAddNode => out.push("v"),
+            .ConfChangeAddLearnerNode => out.push("l"),
+            .ConfChangeRemoveNode => out.push("r"),
+            .ConfChangeUpdateNode => out.push("u"),
+            .Unknown { .. } => out.push("unknown"),
+        }
+        let node_id = change.node_id ?? 0
+        out.push("$node_id")
+    }
+    out
+}
+
+pub fn ensure_conf_state(move state: Option<ConfState>) -> ConfState {
+    let result = state.unwrap_or(ConfState {})
+    if result.auto_leave is .None {
+        result.auto_leave = .Some(false)
+    }
+    result
+}
+
+pub fn ensure_snapshot_metadata(move metadata: Option<SnapshotMetadata>) -> SnapshotMetadata {
+    let result = metadata.unwrap_or(SnapshotMetadata {})
+    let state = ensure_conf_state(std.mem.take(mut result.conf_state))
+    result.conf_state = .Some(state)
+    if result.index is .None {
+        result.index = .Some(0)
+    }
+    if result.term is .None {
+        result.term = .Some(0)
+    }
+    result
+}
+
+pub fn ensure_snapshot(move snapshot: Option<Snapshot>) -> Snapshot {
+    let result = snapshot.unwrap_or(Snapshot {})
+    let metadata = ensure_snapshot_metadata(std.mem.take(mut result.metadata))
+    result.metadata = .Some(metadata)
+    result
+}
+
+priv fn sort_conf_state(mut state: ConfState) {
+    state.voters.sort()
+    state.learners.sort()
+    state.voters_outgoing.sort()
+    state.learners_next.sort()
+}
+
+pub fn conf_state_equivalent(move left: Option<ConfState>, move right: Option<ConfState>) fails { ConfStateError } {
+    if left is .None || right is .None {
+        let left_nil = left is .None
+        let right_nil = right is .None
+        fail .NilInput { left_nil, right_nil }
+    }
+    let left_value = ensure_conf_state(left)
+    let right_value = ensure_conf_state(right)
+    sort_conf_state(mut left_value)
+    sort_conf_state(mut right_value)
+    if left_value != right_value {
+        fail .NotEquivalent { left: left_value, right: right_value }
+    }
+}

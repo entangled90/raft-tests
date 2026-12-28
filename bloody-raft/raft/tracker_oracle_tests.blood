@@ -1,0 +1,37 @@
+namespace raft.tracker_oracle
+
+test "core tracker oracle scenario is repeatable and covers typed failures" {
+    let output = run_scenario("core")?
+    assert output == run_scenario("core")?
+    assert output.starts_with("schema=bloody-raft-m3-v1\nscenario=core\nseed=0\n")
+    assert output.contains("op=4 kind=inflights.add_full error=InflightsFull\n")
+    assert output.contains("op=19 kind=progress.snapshot_sent error=UnhandledState\n")
+    assert output.contains("op=23 kind=progress.invalid_state error=InvalidStateType\n")
+    assert output.contains("op=42 kind=tracker.tally error=\n")
+    assert output.contains("tally=granted=2 rejected=1 result=VotePending")
+    assert output.contains("op=44 kind=tracker.config_clone error=\n")
+}
+
+test "seeded tracker oracle scenario replays every operation deterministically" {
+    let output = run_scenario("seeded")?
+    assert output == run_scenario("seeded")?
+    assert output.starts_with("schema=bloody-raft-m3-v1\nscenario=seeded\nseed=5489\n")
+    assert output.contains("op=1 kind=inflights.add error=\n")
+    assert output.contains("op=64 kind=")
+    assert output.contains("op=65 kind=progress.")
+    assert output.contains("op=128 kind=progress.")
+    assert output.contains("op=129 kind=tracker.")
+    assert output.contains("op=192 kind=tracker.modify error=\n")
+    assert output.contains("error=InflightsFull\n")
+    assert output.contains("error=UnhandledState\n")
+}
+
+test "tracker oracle rejects unknown scenarios" {
+    let rejected = try {
+        run_scenario("unknown")?
+        false
+    } catch {
+        TrackerOracleError.UnknownScenario => true
+    }
+    assert rejected
+}

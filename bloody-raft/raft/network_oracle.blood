@@ -1,0 +1,315 @@
+namespace raft.network_oracle
+
+priv fn network_storage(peers: Vec<u64>) -> raft.MemoryStorage fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers.clone(), auto_leave: .Some(false) }),
+        }),
+    })?
+    storage
+}
+
+priv fn network_config(id: u64, storage: raft.MemoryStorage) -> raft.Config<raft.MemoryStorage> {
+    raft.Config {
+        id,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage.clone()),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+}
+
+priv fn network_nodes() -> (raft.Node<raft.MemoryStorage>, raft.Node<raft.MemoryStorage>, raft.Node<raft.MemoryStorage>) fails { raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let node1 = raft.restart_node(network_config(1, network_storage([1, 2, 3])?))?
+    errdefer raft.Node.close(move node1)
+    let node2 = raft.restart_node(network_config(2, network_storage([1, 2, 3])?))?
+    errdefer raft.Node.close(move node2)
+    let node3 = raft.restart_node(network_config(3, network_storage([1, 2, 3])?))?
+    errdefer raft.Node.close(move node3)
+    (node1, node2, node3)
+}
+
+priv fn network_poll_any<N: raft.Network + ?Discard>(id: u64, node1: raft.Node<raft.MemoryStorage>, node2: raft.Node<raft.MemoryStorage>, node3: raft.Node<raft.MemoryStorage>, network: N, timeout_ns: u64) -> raft.RuntimePoll needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError } {
+    if id == 1 {
+        return raft.poll_node(node1, network, id, false, timeout_ns)?
+    }
+    if id == 2 {
+        return raft.poll_node(node2, network, id, false, timeout_ns)?
+    }
+    raft.poll_node(node3, network, id, false, timeout_ns)?
+}
+
+priv fn network_observe(move poll: raft.RuntimePoll, expected: Vec<u8>) -> bool {
+    for entry in move poll.into_committed() {
+        if entry.data is .Some(data) {
+            if data.view_of() == expected.view_of() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn drive_cluster<N: raft.Network + ?Discard>(node1: raft.Node<raft.MemoryStorage>, node2: raft.Node<raft.MemoryStorage>, node3: raft.Node<raft.MemoryStorage>, network: N, failed: std.sync.Atomic<u64>, check_failed: bool) -> str needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError } {
+    node1.campaign(.None)?
+    let leader: u64 = 0
+    let term: u64 = 0
+    let election_rounds: u64 = 0
+    for _ in 0..128 {
+        if check_failed && failed.load(std.sync.Ordering.Acquire) != 0 {
+            fail raft.RaftError.Message { message: "tcp transport failed" }
+        }
+        let first = network_poll_any(1, node1, node2, node3, network, 1_000_000)?
+        let second = network_poll_any(2, node1, node2, node3, network, 1_000_000)?
+        let third = network_poll_any(3, node1, node2, node3, network, 1_000_000)?
+        if first.leader != 0 {
+            leader = first.leader
+        }
+        if second.leader != 0 {
+            leader = second.leader
+        }
+        if third.leader != 0 {
+            leader = third.leader
+        }
+        term = std.num.max(term, std.num.max(first.term, std.num.max(second.term, third.term)))
+        election_rounds += 1
+        if leader != 0 {
+            break
+        }
+    }
+    assert leader != 0
+    if leader == 1 {
+        node1.propose(std.bytes.of_str("foo"), .None)?
+    } else if leader == 2 {
+        node2.propose(std.bytes.of_str("foo"), .None)?
+    } else {
+        node3.propose(std.bytes.of_str("foo"), .None)?
+    }
+    let seen: u64 = 0
+    let replication_rounds: u64 = 0
+    for _ in 0..256 {
+        if check_failed && failed.load(std.sync.Ordering.Acquire) != 0 {
+            fail raft.RaftError.Message { message: "tcp transport failed" }
+        }
+        let first = network_poll_any(1, node1, node2, node3, network, 1_000_000)?
+        let second = network_poll_any(2, node1, node2, node3, network, 1_000_000)?
+        let third = network_poll_any(3, node1, node2, node3, network, 1_000_000)?
+        if network_observe(move first, std.bytes.of_str("foo")) {
+            seen |= 1
+        }
+        if network_observe(move second, std.bytes.of_str("foo")) {
+            seen |= 2
+        }
+        if network_observe(move third, std.bytes.of_str("foo")) {
+            seen |= 4
+        }
+        replication_rounds += 1
+        if seen == 7 {
+            break
+        }
+    }
+    if check_failed && failed.load(std.sync.Ordering.Acquire) != 0 {
+        fail raft.RaftError.Message { message: "tcp transport failed" }
+    }
+    assert seen == 7
+    "leader=$leader term=$term election_rounds=$election_rounds replication_rounds=$replication_rounds seen=$seen\n"
+}
+
+priv fn memory_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let (node1, node2, node3) = network_nodes()?
+    let network = raft.MemoryNetwork.new([3, 1, 2])
+    let failed = std.sync.Atomic.new(0u64)
+    scope {
+        let task1 = fork {
+            node1.run()
+        }
+        let task2 = fork {
+            node2.run()
+        }
+        let task3 = fork {
+            node3.run()
+        }
+        defer {
+            node1.stop()
+            node2.stop()
+            node3.stop()
+            task1.join_ok()
+            task2.join_ok()
+            task3.join_ok()
+            raft.Node.close(move node1)
+            raft.Node.close(move node2)
+            raft.Node.close(move node3)
+            network.close()
+        }
+        let output = drive_cluster(node1, node2, node3, network, failed, false)?
+        let _ = std.sync.Atomic.into_inner(move failed)
+        output
+    }
+}
+
+priv struct TcpCluster {
+    node1: raft.Node<raft.MemoryStorage>,
+    node2: raft.Node<raft.MemoryStorage>,
+    node3: raft.Node<raft.MemoryStorage>,
+    listener1: std.os.Fd,
+    listener2: std.os.Fd,
+    listener3: std.os.Fd,
+    network: raft.TcpNetwork,
+    source: std.tasks.CancelSource,
+    failed: std.sync.Atomic<u64>,
+}
+
+priv fn TcpCluster.close_resources(move cluster: TcpCluster) -> () needs { std.sys.Net } {
+    let TcpCluster { node1, node2, node3, listener1, listener2, listener3, network, source, failed } = move cluster
+    raft.Node.close(move node1)
+    raft.Node.close(move node2)
+    raft.Node.close(move node3)
+    std.sys.Net.close_quiet(move listener1)
+    std.sys.Net.close_quiet(move listener2)
+    std.sys.Net.close_quiet(move listener3)
+    network.close()
+    std.tasks.CancelSource.close(move source)
+    let _ = std.sync.Atomic.into_inner(move failed)
+}
+
+priv fn tcp_cluster_new() -> TcpCluster needs { std.sys.Net } fails { std.sys.IoError, raft.TransportError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let (node1, node2, node3) = network_nodes()?
+    errdefer {
+        raft.Node.close(move node1)
+        raft.Node.close(move node2)
+        raft.Node.close(move node3)
+    }
+    let listener1 = raft.tcp_listen_loopback(0)?
+    errdefer std.sys.Net.close_quiet(move listener1)
+    let listener2 = raft.tcp_listen_loopback(0)?
+    errdefer std.sys.Net.close_quiet(move listener2)
+    let listener3 = raft.tcp_listen_loopback(0)?
+    errdefer std.sys.Net.close_quiet(move listener3)
+    let port1 = raft.tcp_local_port(listener1)?
+    let port2 = raft.tcp_local_port(listener2)?
+    let port3 = raft.tcp_local_port(listener3)?
+    let peers: Vec<raft.TcpPeer> = [
+        raft.TcpPeer { id: 3, port: port3 },
+        raft.TcpPeer { id: 1, port: port1 },
+        raft.TcpPeer { id: 2, port: port2 },
+    ]
+    let network = raft.TcpNetwork.new(peers, std.os.Timespec { sec: 1, nsec: 0 })?
+    errdefer network.close()
+    let source = std.tasks.CancelSource.new()
+    errdefer std.tasks.CancelSource.close(move source)
+    let failed = std.sync.Atomic.new(0u64)
+    TcpCluster { node1, node2, node3, listener1, listener2, listener3, network, source, failed }
+}
+
+priv fn tcp_sender_wrapper(network: raft.TcpNetwork, to: u64, cancel: std.tasks.CancelToken, failed: std.sync.Atomic<u64>) -> () needs { std.sys.Net, std.tasks.Tasks } {
+    let result: std.Result<(), raft.TransportError> = try {
+        raft.tcp_send_loop(network, to, cancel)?
+    }
+    if result is .Err(_) {
+        failed.store(1u64, std.sync.Ordering.Release)
+    }
+}
+
+priv fn tcp_listener_wrapper(listener: std.os.Fd, network: raft.TcpNetwork, id: u64, cancel: std.tasks.CancelToken, failed: std.sync.Atomic<u64>) -> () needs { std.sys.Net, std.tasks.Tasks } {
+    let result: std.Result<(), raft.TransportError> = try {
+        raft.tcp_serve_loop(listener, network, id, cancel)?
+    }
+    if result is .Err(_) {
+        failed.store(1u64, std.sync.Ordering.Release)
+    }
+}
+
+priv fn tcp_scenario() -> str needs { raft.StorageSync, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let cluster = tcp_cluster_new()?
+    scope {
+        let task1 = fork {
+            cluster.node1.run()
+        }
+        let task2 = fork {
+            cluster.node2.run()
+        }
+        let task3 = fork {
+            cluster.node3.run()
+        }
+        let send1 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_sender_wrapper(cluster.network, 1, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        let send2 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_sender_wrapper(cluster.network, 2, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        let send3 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_sender_wrapper(cluster.network, 3, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        let serve1 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_listener_wrapper(cluster.listener1, cluster.network, 1, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        let serve2 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_listener_wrapper(cluster.listener2, cluster.network, 2, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        let serve3 = fork {
+            let shared = cluster.source.share()
+            let token = shared.token()
+            tcp_listener_wrapper(cluster.listener3, cluster.network, 3, token, cluster.failed)
+            std.tasks.CancelSource.close(move shared)
+        }
+        defer {
+            cluster.source.cancel()
+            cluster.node1.stop()
+            cluster.node2.stop()
+            cluster.node3.stop()
+            task1.join_ok()
+            task2.join_ok()
+            task3.join_ok()
+            send1.join_ok()
+            send2.join_ok()
+            send3.join_ok()
+            serve1.join_ok()
+            serve2.join_ok()
+            serve3.join_ok()
+            cluster.close_resources()
+        }
+        drive_cluster(cluster.node1, cluster.node2, cluster.node3, cluster.network, cluster.failed, true)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.TransportError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    provide { raft.StorageSync.Memory, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 || (args[0] != "memory" && args[0] != "tcp") {
+            std.sys.Stdio.eprintln("usage: blood-network-oracle memory|tcp")
+            return 2u8
+        }
+        let output = if args[0] == "memory" {
+            memory_scenario()?
+        } else {
+            tcp_scenario()?
+        }
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output))?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-network-oracle: I/O failure")
+                1u8
+            }
+        }
+    }
+}

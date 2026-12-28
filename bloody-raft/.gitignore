@@ -1,0 +1,6 @@
+/.blood-setup/
+/.blood/
+/reference/etcd-raft/
+/reference/*.tar.gz
+/reference/tools/
+/reference/tla-baseline/states/

@@ -1,0 +1,107 @@
+namespace raft
+
+priv fn learner_conf_state() -> raft.raftpb.ConfState {
+    raft.raftpb.ConfState { voters: [1], learners: [2] }
+}
+
+test "M6 core learner election timeout does not start an election" {
+    let node = network_raft(2, learner_conf_state())?
+    node.become_follower(1, NONE)?
+    node.randomized_election_timeout = node.election_timeout
+    for _ in 0..node.election_timeout {
+        let _ = node.tick()?
+    }
+    assert node.state is .StateFollower
+}
+
+test "M6 core learner promotion allows a later election" {
+    let first = network_raft(1, learner_conf_state())?
+    let second = network_raft(2, learner_conf_state())?
+    first.become_follower(1, NONE)?
+    second.become_follower(1, NONE)?
+    let peers: Vec<NetworkPeer> = [.Node(first), .Node(second)]
+    let network = network_new(peers, false)?
+    assert network_node(network, 1)?.state != .StateLeader
+
+    let node = network_take(mut network, 1)?
+    node.randomized_election_timeout = node.election_timeout
+    for _ in 0..node.election_timeout {
+        let _ = node.tick()?
+    }
+    advance_test_messages(mut node)?
+    network_put(mut network, 1, move node)
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.state is .StateFollower
+
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+    })?
+    let change = raft.raftpb.conf_change_v1_as_v2(raft.raftpb.ConfChange {
+        node_id: .Some(2), change_type: .Some(.ConfChangeAddNode),
+    })
+    let node = network_take(mut network, 1)?
+    let _ = node.apply_conf_change(change.clone())?
+    network_put(mut network, 1, move node)
+    let node = network_take(mut network, 2)?
+    let _ = node.apply_conf_change(change)?
+    assert !node.is_learner
+    node.randomized_election_timeout = node.election_timeout
+    for _ in 0..node.election_timeout {
+        let _ = node.tick()?
+    }
+    advance_test_messages(mut node)?
+    network_put(mut network, 2, move node)
+
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgBeat),
+    })?
+    assert network_node(network, 1)?.state is .StateFollower
+    assert network_node(network, 2)?.state is .StateLeader
+}
+
+test "M6 core learner can vote" {
+    let node = network_raft(2, learner_conf_state())?
+    node.become_follower(1, NONE)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(2), term: .Some(2),
+        message_type: .Some(.MsgVote), log_term: .Some(11), index: .Some(11),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgVoteResp)
+    assert !(messages[0].reject ?? false)
+}
+
+test "M6 core learner log replication" {
+    let first = network_raft(1, learner_conf_state())?
+    let second = network_raft(2, learner_conf_state())?
+    let peers: Vec<NetworkPeer> = [.Node(first), .Node(second)]
+    let network = network_new(peers, false)?
+    let node = network_take(mut network, 1)?
+    node.become_follower(1, NONE)?
+    network_put(mut network, 1, move node)
+    let node = network_take(mut network, 2)?
+    node.become_follower(1, NONE)?
+    network_put(mut network, 2, move node)
+
+    let node = network_take(mut network, 1)?
+    node.randomized_election_timeout = node.election_timeout
+    for _ in 0..node.election_timeout {
+        let _ = node.tick()?
+    }
+    advance_test_messages(mut node)?
+    network_put(mut network, 1, move node)
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+    })?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert network_node(network, 2)?.is_learner
+
+    network_send_one(mut network, proposal_message(std.bytes.of_str("somedata")))?
+    let leader = network_node(network, 1)?
+    let learner = network_node(network, 2)?
+    assert leader.raft_log.committed == 2
+    assert learner.raft_log.committed == leader.raft_log.committed
+    let progress = leader.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.r#match == learner.raft_log.committed
+}

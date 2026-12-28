@@ -1,0 +1,865 @@
+namespace raft
+
+priv struct IgnoreSizeHintMemStorage {
+    inner: MemoryStorage
+}
+
+impl Storage for IgnoreSizeHintMemStorage {
+    fn initial_state(mut storage: Self) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) fails { LogError } {
+        MemoryStorage.initial_state(mut storage.inner)
+    }
+
+    fn entries(storage: Self, lo: u64, hi: u64, _max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+        MemoryStorage.entries(storage.inner, lo, hi, std.u64.MAX)?
+    }
+
+    fn term(storage: Self, index: u64) -> u64 fails { LogError } {
+        MemoryStorage.term(storage.inner, index)?
+    }
+
+    fn last_index(storage: Self) -> u64 fails { LogError } {
+        MemoryStorage.last_index(storage.inner)
+    }
+
+    fn first_index(storage: Self) -> u64 fails { LogError } {
+        MemoryStorage.first_index(storage.inner)
+    }
+
+    fn snapshot(mut storage: Self) -> raft.raftpb.Snapshot fails { LogError } {
+        MemoryStorage.snapshot(mut storage.inner)
+    }
+}
+
+priv fn rawnode_step_storage() -> MemoryStorage fails { LogError } {
+    let storage = MemoryStorage.new()
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(1) }))
+    storage.append([raft.raftpb.Entry { term: .Some(1), index: .Some(1) }])?
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1] }),
+            index: .Some(1),
+            term: .Some(1),
+        }),
+    })?
+    storage
+}
+
+priv fn rawnode_step_error(mut raw: RawNode<MemoryStorage>, message_type: raft.raftpb.MessageType) -> str fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    try {
+        let _ = raw.step(raft.raftpb.Message { message_type: .Some(message_type) })?
+        ""
+    } catch {
+        RawNodeError.StepLocalMessage => "raft: cannot step raft local message"
+        RawNodeError.StepPeerNotFound => "raft: cannot step as peer not found"
+        failure => fail failure
+    }
+}
+
+priv fn rawnode_persist_and_advance(mut raw: RawNode<MemoryStorage>, ready: Ready) -> () fails { RawNodeError, LogError } {
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+}
+
+priv fn rawnode_campaign_leader(mut raw: RawNode<MemoryStorage>) -> () fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let _ = raw.campaign()?
+    let attempts: u64 = 0
+    while attempts < 16 {
+        let ready = raw.ready()?
+        let leader = if ready.soft_state is .Some(state) { state.lead == raw.raft.id } else { false }
+        rawnode_persist_and_advance(mut raw, ready)?
+        if leader {
+            return
+        }
+        attempts += 1
+    }
+    fail RaftError.Message { message: "RawNode did not become leader" }
+}
+
+priv fn rawnode_async_leader_ready(mut raw: RawNode<MemoryStorage>) -> Ready fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let _ = raw.campaign()?
+    let vote = raw.ready()?
+    assert vote.messages.len() == 1
+    assert vote.messages[0].message_type == .Some(.MsgStorageAppend)
+    let responses = vote.messages[0].responses.clone()
+    for response in move responses {
+        let _ = raw.step(response)?
+    }
+    raw.ready()?
+}
+
+priv fn rawnode_apply_conf_entries(mut raw: RawNode<MemoryStorage>, entries: Vec<raft.raftpb.Entry>) -> Option<raft.raftpb.ConfState> fails { LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError } {
+    let result: Option<raft.raftpb.ConfState> = .None
+    for entry in entries {
+        let entry_type = entry.entry_type ?? .EntryNormal
+        if entry_type is .EntryConfChange || entry_type is .EntryConfChangeV2 {
+            let change = decode_conf_change(entry)?
+            result = .Some(raw.apply_conf_change(change)?)
+        }
+    }
+    result
+}
+
+priv fn rawnode_propose_and_apply_v1(mut raw: RawNode<MemoryStorage>, change: raft.raftpb.ConfChange) -> () fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError } {
+    let _ = raw.propose_conf_change(.Some(.V1(change.clone())))?
+    let ready = raw.ready()?
+    raw.raft.raft_log.storage.append(ready.entries)?
+    let _ = rawnode_apply_conf_entries(mut raw, ready.committed_entries)?
+    raw.advance(ready)?
+}
+
+priv struct RawNodeConfCase {
+    change: raft.raftpb.ConfChangeI
+    expected: raft.raftpb.ConfState
+    after_leave: Option<raft.raftpb.ConfState> = .None
+}
+
+priv fn rawnode_check_leave(mut raw: RawNode<MemoryStorage>, ready: Ready, expected: raft.raftpb.ConfState, context: Option<Vec<u8>>) -> () fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError } {
+    assert ready.entries.len() == 1
+    assert (ready.entries[0].entry_type ?? .EntryNormal) is .EntryConfChangeV2
+    let change = decode_conf_change(ready.entries[0])?
+    assert change == .V2(raft.raftpb.ConfChangeV2 { context: context.clone() })
+    let actual = raw.apply_conf_change(change)?
+    raft.raftpb.conf_state_equivalent(.Some(actual), .Some(expected.clone()))?
+    raw.advance(ready)?
+}
+
+priv fn rawnode_run_conf_case(mut raw: RawNode<MemoryStorage>, case: RawNodeConfCase) -> () fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError } {
+    let _ = raw.campaign()?
+    let proposed = false
+    let result: Option<raft.raftpb.ConfState> = .None
+    while result is .None {
+        let ready = raw.ready()?
+        raw.raft.raft_log.storage.append(ready.entries)?
+        let applied = rawnode_apply_conf_entries(mut raw, ready.committed_entries)?
+        if applied is .Some(state) {
+            result = .Some(state)
+        }
+        let leader = if ready.soft_state is .Some(state) { state.lead == raw.raft.id } else { false }
+        raw.advance(ready)?
+        if !proposed && leader {
+            let _ = raw.propose(std.bytes.of_str("somedata"))?
+            let _ = raw.propose_conf_change(.Some(case.change.clone()))?
+            proposed = true
+        }
+    }
+
+    let change_data = match case.change {
+        .V1(value) => raft.raftpb.ConfChange.encode(value)
+        .V2(value) => raft.raftpb.ConfChangeV2.encode(value)
+    }
+    let expected_type = if case.change is .V1(_) { raft.raftpb.EntryType.EntryConfChange } else { raft.raftpb.EntryType.EntryConfChangeV2 }
+    let last_index = raw.raft.raft_log.storage.last_index()
+    let entries = raw.raft.raft_log.storage.entries(last_index - 1, last_index + 1, std.u64.MAX)?
+    assert entries.len() == 2
+    assert entries[0].data == .Some(std.bytes.of_str("somedata"))
+    assert (entries[1].entry_type ?? .EntryNormal) == expected_type
+    assert entries[1].data == .Some(change_data)
+    let actual = result ?? fail RaftError.Message { message: "missing applied conf state" }
+    raft.raftpb.conf_state_equivalent(.Some(actual), .Some(case.expected.clone()))?
+
+    let (auto_leave, enter_joint) = raft.raftpb.conf_change_enter_joint(raft.raftpb.conf_change_as_v2(case.change.clone()))?
+    let extra = if auto_leave && enter_joint { 1 } else { 0 }
+    assert raw.raft.pending_conf_index == last_index + extra
+
+    let ready = raw.ready()?
+    if case.expected.auto_leave ?? false {
+        if case.after_leave is .Some(expected) {
+            rawnode_check_leave(mut raw, ready, expected, .None)?
+        } else {
+            fail RaftError.Message { message: "missing automatic leave expectation" }
+        }
+        return
+    }
+
+    assert ready.entries.is_empty()
+    raw.advance(ready)?
+    if case.after_leave is .None {
+        return
+    }
+    let _ = raw.propose_conf_change(.Some(.V2(raft.raftpb.ConfChangeV2 { context: .Some(std.bytes.of_str("manual")) })))?
+    let leave_ready = raw.ready()?
+    if case.after_leave is .Some(expected) {
+        rawnode_check_leave(mut raw, leave_ready, expected, .Some(std.bytes.of_str("manual")))?
+    }
+}
+
+test "RawNode.step rejects local messages and unknown response peers for every upstream message type" {
+    let raw_type: i32 = 0
+    while raw_type < 24 {
+        let message_type = raft.raftpb.message_type_from_number(raw_type)
+        let raw = RawNode.new(test_config(1, rawnode_step_storage()?))?
+        if is_local_msg(message_type) || is_response_msg(message_type) {
+            let error = rawnode_step_error(mut raw, message_type)?
+            if is_local_msg(message_type) {
+                assert error == "raft: cannot step raft local message"
+            } else {
+                assert error == "raft: cannot step as peer not found"
+            }
+        } else {
+            let _result: Option<StepOutcome> = try {
+                raw.step(raft.raftpb.Message { message_type: .Some(message_type) })?
+            }
+        }
+        raw_type += 1
+    }
+}
+
+test "RawNode.start matches upstream Ready and Advance cycles" {
+    let storage = MemoryStorage.new()
+    storage.ents[0].index = .Some(1)
+    let first_index = storage.first_index()
+    let last_index = storage.last_index()
+    assert first_index == 2 && last_index == 1
+    assert (try storage.entries(first_index, first_index, std.u64.MAX)).is_err()
+    assert (try storage.entries(last_index, last_index, std.u64.MAX)).is_err()
+    let initial = storage.initial_state()
+    assert is_empty_hard_state(initial.0)
+    assert initial.1.voters.is_empty()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(1),
+            term: .Some(0),
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1] }),
+        }),
+    })?
+
+    let raw = RawNode.new(test_config(1, storage))?
+    assert !raw.has_ready()?
+    let _ = raw.campaign()?
+    let ready = raw.ready()?
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+
+    let _ = raw.propose(std.bytes.of_str("foo"))?
+    assert raw.has_ready()?
+    let ready = raw.ready()?
+    let expected: Vec<raft.raftpb.Entry> = [
+        raft.raftpb.Entry { term: .Some(1), index: .Some(2) },
+        raft.raftpb.Entry { term: .Some(1), index: .Some(3), data: .Some(std.bytes.of_str("foo")) },
+    ]
+    assert ready.entries == expected
+    assert ready.must_sync
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+
+    assert raw.has_ready()?
+    let ready = raw.ready()?
+    assert ready.entries.is_empty()
+    assert !ready.must_sync
+    assert ready.soft_state is .None
+    assert ready.hard_state == .Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(3) })
+    assert ready.committed_entries == expected
+    raw.advance(ready)?
+    assert !raw.has_ready()?
+    assert raw.basic_status().applied == 3
+}
+
+test "RawNode.status exposes leader progress and configuration" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    assert raw.status().progress.len() == 0
+    let _ = raw.campaign()?
+    let ready = raw.ready()?
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.advance(ready)?
+
+    let status = raw.status()
+    assert status.basic.id == 1
+    assert status.basic.soft_state.lead == 1
+    assert status.basic.soft_state.raft_state is .StateLeader
+    assert status.basic.hard_state == raw.raft.hard_state()
+    assert status.progress.get_cloned(1) == raw.raft.trk.progress.get_cloned(1)
+    let expected = raft.tracker.Config {
+        voters: raft.quorum.JointConfig { first: raft.quorum.MajorityConfig.new([1]) },
+    }
+    assert status.config == expected
+    assert raw.basic_status().id == 1
+    assert raw.basic_status().soft_state.raft_state is .StateLeader
+}
+
+test "RawNode.consume Ready accepts messages and Advance preserves new messages" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let first = raft.raftpb.Message { context: .Some(std.bytes.of_str("foo")) }
+    let second = raft.raftpb.Message { context: .Some(std.bytes.of_str("bar")) }
+
+    raw.raft.msgs.push(first.clone())
+    let ready = raw.ready_without_accept()?
+    assert ready.messages == [first.clone()]
+    assert raw.raft.msgs == [first.clone()]
+
+    let ready = raw.ready()?
+    assert raw.raft.msgs.is_empty()
+    assert ready.messages == [first]
+    raw.raft.msgs.push(second.clone())
+    raw.advance(ready)?
+    assert raw.raft.msgs == [second]
+}
+
+test "RawNode.async storage append and apply responses drive Ready cycles" {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.async_storage_writes = true
+    let raw = RawNode.new(config)?
+    assert !raw.has_ready()?
+    let _ = raw.campaign()?
+
+    let ready = raw.ready()?
+    assert ready.soft_state is .Some(state) && state.lead == 0 && state.raft_state is .StateCandidate
+    assert ready.hard_state == .Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(0) })
+    assert ready.entries.is_empty() && ready.committed_entries.is_empty()
+    assert ready.must_sync
+    assert ready.messages.len() == 1
+    assert ready.messages[0].message_type == .Some(.MsgStorageAppend)
+    assert ready.messages[0].to_id == .Some(LOCAL_APPEND_THREAD) && ready.messages[0].from_id == .Some(1)
+    assert ready.messages[0].term == .Some(1) && ready.messages[0].vote == .Some(1) && ready.messages[0].commit == .Some(0)
+    assert ready.messages[0].entries.is_empty()
+    assert ready.messages[0].responses.len() == 1
+    assert ready.messages[0].responses[0].message_type == .Some(.MsgVoteResp)
+    assert ready.messages[0].responses[0].to_id == .Some(1) && ready.messages[0].responses[0].from_id == .Some(1)
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    let responses = ready.messages[0].responses.clone()
+    for response in move responses {
+        let _ = raw.step(response)?
+    }
+
+    let ready = raw.ready()?
+    let expected = raft.raftpb.Entry { term: .Some(1), index: .Some(1) }
+    assert ready.soft_state is .Some(state) && state.lead == 1 && state.raft_state is .StateLeader
+    assert ready.hard_state is .None
+    assert ready.entries == [expected.clone()]
+    assert ready.committed_entries.is_empty()
+    assert ready.must_sync
+    assert ready.messages.len() == 1
+    assert ready.messages[0].message_type == .Some(.MsgStorageAppend)
+    assert ready.messages[0].term is .None && ready.messages[0].vote is .None && ready.messages[0].commit is .None
+    assert ready.messages[0].entries == [expected.clone()]
+    assert ready.messages[0].responses.len() == 2
+    assert ready.messages[0].responses[0].message_type == .Some(.MsgAppResp)
+    assert ready.messages[0].responses[0].index == .Some(1)
+    assert ready.messages[0].responses[1].message_type == .Some(.MsgStorageAppendResp)
+    assert ready.messages[0].responses[1].from_id == .Some(LOCAL_APPEND_THREAD)
+    assert ready.messages[0].responses[1].term == .Some(1)
+    assert ready.messages[0].responses[1].index == .Some(1) && ready.messages[0].responses[1].log_term == .Some(1)
+    raw.raft.raft_log.storage.append(ready.entries)?
+
+    let append_response = ready.messages[0].responses[0].clone()
+    let stable_response = ready.messages[0].responses[1].clone()
+    let _ = raw.step(append_response)?
+    let gated = raw.ready_without_accept()?
+    assert gated.committed_entries.is_empty()
+    let has_apply = false
+    for message in gated.messages {
+        if message.message_type == .Some(.MsgStorageApply) {
+            has_apply = true
+        }
+    }
+    assert !has_apply
+    let _ = raw.step(stable_response)?
+
+    let ready = raw.ready()?
+    assert ready.hard_state == .Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(1) })
+    assert ready.entries.is_empty()
+    assert ready.committed_entries == [expected.clone()]
+    assert !ready.must_sync
+    assert ready.messages.len() == 2
+    assert ready.messages[0].message_type == .Some(.MsgStorageAppend)
+    assert ready.messages[0].term == .Some(1) && ready.messages[0].vote == .Some(1) && ready.messages[0].commit == .Some(1)
+    assert ready.messages[0].responses.is_empty()
+    assert ready.messages[1].message_type == .Some(.MsgStorageApply)
+    assert ready.messages[1].to_id == .Some(LOCAL_APPLY_THREAD) && ready.messages[1].from_id == .Some(1)
+    assert ready.messages[1].term == .Some(0)
+    assert ready.messages[1].entries == [expected.clone()]
+    assert ready.messages[1].responses.len() == 1
+    assert ready.messages[1].responses[0].message_type == .Some(.MsgStorageApplyResp)
+    assert ready.messages[1].responses[0].from_id == .Some(LOCAL_APPLY_THREAD)
+    assert ready.messages[1].responses[0].to_id == .Some(1)
+    assert ready.messages[1].responses[0].term == .Some(0)
+    assert ready.messages[1].responses[0].entries == [expected]
+    raw.raft.raft_log.storage.append(ready.messages[0].entries)?
+    raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    let apply_response = ready.messages[1].responses[0].clone()
+    let _ = raw.step(apply_response)?
+    assert raw.basic_status().applied == 1
+    assert !raw.has_ready()?
+
+    let advance_error = try {
+        raw.advance(Ready {})?
+        ""
+    } catch {
+        RawNodeError.AdvanceWithAsyncStorageWrites => "Advance must not be called when using AsyncStorageWrites"
+        failure => fail failure
+    }
+    assert advance_error == "Advance must not be called when using AsyncStorageWrites"
+}
+
+test "RawNode.async append responses reject stale and mismatched ABA stabilization" {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.async_storage_writes = true
+    let raw = RawNode.new(config)?
+    raw.raft.term = 3
+    raw.raft.raft_log.append([raft.raftpb.Entry { term: .Some(3), index: .Some(1), data: .Some(std.bytes.of_str("new")) }])?
+    assert raw.raft.raft_log.unstable.entries.len() == 1
+
+    let _ = raw.step(raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppendResp),
+        to_id: .Some(1),
+        from_id: .Some(LOCAL_APPEND_THREAD),
+        term: .Some(1),
+        index: .Some(1),
+        log_term: .Some(1),
+    })?
+    assert raw.raft.raft_log.unstable.entries.len() == 1
+    assert raw.raft.raft_log.unstable.entries[0].term == .Some(3)
+
+    let _ = raw.step(raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppendResp),
+        to_id: .Some(1),
+        from_id: .Some(LOCAL_APPEND_THREAD),
+        term: .Some(3),
+        index: .Some(1),
+        log_term: .Some(2),
+    })?
+    assert raw.raft.raft_log.unstable.entries.len() == 1
+    assert raw.raft.raft_log.unstable.entries[0].term == .Some(3)
+
+    let _ = raw.step(raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppendResp),
+        to_id: .Some(1),
+        from_id: .Some(LOCAL_APPEND_THREAD),
+        term: .Some(3),
+        index: .Some(1),
+        log_term: .Some(3),
+    })?
+    assert raw.raft.raft_log.unstable.entries.is_empty()
+    assert raw.raft.raft_log.unstable.offset == 2
+}
+
+test "RawNode.async Ready pipelines appends without Advance" {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.async_storage_writes = true
+    let raw = RawNode.new(config)?
+    let first = rawnode_async_leader_ready(mut raw)?
+    assert first.entries.len() == 1 && (first.entries[0].index ?? 0) == 1
+
+    let _ = raw.propose(std.bytes.of_str("second"))?
+    let second = raw.ready()?
+    assert raw.raft.raft_log.unstable.entries.len() == 2
+    assert second.entries.len() == 1
+    assert (second.entries[0].index ?? 0) == 2
+    assert second.entries[0].data == .Some(std.bytes.of_str("second"))
+    assert second.committed_entries.is_empty()
+    assert second.must_sync
+    assert second.messages.len() == 1
+    assert second.messages[0].message_type == .Some(.MsgStorageAppend)
+    assert second.messages[0].entries.len() == 1 && (second.messages[0].entries[0].index ?? 0) == 2
+    assert second.messages[0].responses.len() == 2
+    assert second.messages[0].responses[0].message_type == .Some(.MsgAppResp)
+    assert second.messages[0].responses[0].index == .Some(2)
+    assert second.messages[0].responses[1].message_type == .Some(.MsgStorageAppendResp)
+    assert second.messages[0].responses[1].index == .Some(2)
+    assert second.messages[0].responses[1].log_term == .Some(1)
+}
+
+test "RawNode.async storage append carries and acknowledges snapshots" {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.async_storage_writes = true
+    let raw = RawNode.new(config)?
+    let snapshot = raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1] }),
+            index: .Some(1),
+            term: .Some(1),
+        }),
+    }
+    raw.raft.raft_log.restore(snapshot.clone())
+    let ready = raw.ready()?
+    assert ready.snapshot == .Some(snapshot.clone())
+    assert ready.entries.is_empty() && ready.committed_entries.is_empty()
+    assert !ready.must_sync
+    assert ready.messages.len() == 1
+    assert ready.messages[0].message_type == .Some(.MsgStorageAppend)
+    assert ready.messages[0].snapshot == .Some(snapshot.clone())
+    assert ready.messages[0].responses.len() == 1
+    let response = ready.messages[0].responses[0].clone()
+    assert response.message_type == .Some(.MsgStorageAppendResp)
+    assert response.snapshot == .Some(snapshot)
+    assert response.index is .None && response.log_term is .None
+    let _ = raw.step(response)?
+    assert !raw.raft.raft_log.has_next_or_in_progress_snapshot()
+    assert raw.basic_status().applied == 1
+    assert !raw.has_ready()?
+}
+
+test "RawNode.read_index emits and clears read states through Ready" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    raw.raft.read_states = [ReadState { index: 1, request_ctx: std.bytes.of_str("somedata") }]
+    assert raw.has_ready()?
+    let ready = raw.ready()?
+    assert ready.read_states.len() == 1
+    assert ready.read_states[0].index == 1
+    assert ready.read_states[0].request_ctx == std.bytes.of_str("somedata")
+    rawnode_persist_and_advance(mut raw, ready)?
+    assert raw.raft.read_states.is_empty()
+
+    rawnode_campaign_leader(mut raw)?
+    let outcome = raw.read_index(std.bytes.of_str("somedata2"))
+    assert outcome.is_some()
+    assert raw.has_ready()?
+    let ready = raw.ready()?
+    assert ready.read_states.len() == 1
+    assert ready.read_states[0].index == 1
+    assert ready.read_states[0].request_ctx == std.bytes.of_str("somedata2")
+    rawnode_persist_and_advance(mut raw, ready)?
+    assert raw.raft.read_states.is_empty()
+}
+
+test "RawNode.propose_conf_change preserves later changes after duplicate nodes" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let ready = raw.ready()?
+    rawnode_persist_and_advance(mut raw, ready)?
+    rawnode_campaign_leader(mut raw)?
+
+    let first = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(1) }
+    let first_data = raft.raftpb.ConfChange.encode(first)
+    rawnode_propose_and_apply_v1(mut raw, first)?
+    rawnode_propose_and_apply_v1(mut raw, first)?
+    let second = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }
+    let second_data = raft.raftpb.ConfChange.encode(second)
+    rawnode_propose_and_apply_v1(mut raw, second)?
+
+    let last_index = raw.raft.raft_log.storage.last_index()
+    let entries = raw.raft.raft_log.storage.entries(last_index - 2, last_index + 1, std.u64.MAX)?
+    assert entries.len() == 3
+    assert entries[0].data == .Some(first_data)
+    assert entries[1].entry_type == .Some(.EntryNormal) && entries[1].data is .None
+    assert entries[2].data == .Some(second_data)
+}
+
+test "RawNode reporting and transfer wrappers preserve core outcomes" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1, 2, 3])?))?
+    raw.raft.become_candidate()?
+    raw.raft.become_leader()?
+    raw.raft.msgs = []
+    raw.raft.msgs_after_append = []
+
+    assert raw.transfer_leader(2).is_some()
+    assert raw.raft.lead_transferee == 2
+    if raw.raft.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        raw.raft.trk.progress.insert(2, progress)
+    }
+    assert raw.report_unreachable(2).is_some()
+    assert raw.raft.trk.progress.get_view(2) is .Some(progress) && progress.state is .StateProbe
+
+    if raw.raft.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_snapshot(4)
+        raw.raft.trk.progress.insert(2, progress)
+    }
+    assert raw.report_snapshot(2, .SnapshotFailure).is_some()
+    assert raw.raft.trk.progress.get_view(2) is .Some(progress) && progress.state is .StateProbe && progress.pending_snapshot == 0 && progress.msg_app_flow_paused
+
+    if raw.raft.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_snapshot(4)
+        raw.raft.trk.progress.insert(2, progress)
+    }
+    assert raw.report_snapshot(2, .SnapshotFinish).is_some()
+    assert raw.raft.trk.progress.get_view(2) is .Some(progress) && progress.state is .StateProbe && progress.msg_app_flow_paused
+
+    let term = raw.raft.term
+    raw.raft.become_follower(term, 2)?
+    let _ = raw.forget_leader()?
+    assert raw.raft.lead == NONE
+}
+
+test "RawNode.with_progress visits sorted peers and learners with read-only progress" {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: [2, 1], learners: [3] }),
+        }),
+    })?
+    let raw = RawNode.new(test_config(1, storage))?
+    let visited: Vec<(u64, ProgressType)> = []
+    raw.with_progress(|id: u64, progress_type: ProgressType, progress: view raft.tracker.Progress| -> () {
+        visited.push((id, progress_type))
+        assert progress.next > 0
+    })
+    assert visited == [(1, ProgressType.ProgressTypePeer), (2, ProgressType.ProgressTypePeer), (3, ProgressType.ProgressTypeLearner)]
+}
+
+test "RawNode.propose and apply ConfChange match all upstream V1 V2 and joint cases" {
+    let cases: Vec<RawNodeConfCase> = [
+        RawNodeConfCase {
+            change: .V1(raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }),
+            expected: raft.raftpb.ConfState { voters: [1, 2] },
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 { changes: [raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }] }),
+            expected: raft.raftpb.ConfState { voters: [1, 2] },
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 { changes: [raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }] }),
+            expected: raft.raftpb.ConfState { voters: [1], learners: [2] },
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 {
+                changes: [raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }],
+                transition: .Some(.ConfChangeTransitionJointExplicit),
+            }),
+            expected: raft.raftpb.ConfState { voters: [1], voters_outgoing: [1], learners: [2] },
+            after_leave: .Some(raft.raftpb.ConfState { voters: [1], learners: [2] }),
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 {
+                changes: [raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }],
+                transition: .Some(.ConfChangeTransitionJointImplicit),
+            }),
+            expected: raft.raftpb.ConfState { voters: [1], voters_outgoing: [1], learners: [2], auto_leave: .Some(true) },
+            after_leave: .Some(raft.raftpb.ConfState { voters: [1], learners: [2] }),
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 { changes: [
+                raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) },
+                raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(1) },
+                raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(3) },
+            ] }),
+            expected: raft.raftpb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1], auto_leave: .Some(true) },
+            after_leave: .Some(raft.raftpb.ConfState { voters: [2], learners: [1, 3] }),
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 {
+                changes: [
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) },
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(1) },
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(3) },
+                ],
+                transition: .Some(.ConfChangeTransitionJointExplicit),
+            }),
+            expected: raft.raftpb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1] },
+            after_leave: .Some(raft.raftpb.ConfState { voters: [2], learners: [1, 3] }),
+        },
+        RawNodeConfCase {
+            change: .V2(raft.raftpb.ConfChangeV2 {
+                changes: [
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) },
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(1) },
+                    raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(3) },
+                ],
+                transition: .Some(.ConfChangeTransitionJointImplicit),
+            }),
+            expected: raft.raftpb.ConfState { voters: [2], voters_outgoing: [1], learners: [3], learners_next: [1], auto_leave: .Some(true) },
+            after_leave: .Some(raft.raftpb.ConfState { voters: [2], learners: [1, 3] }),
+        },
+    ]
+    for case in cases {
+        let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+        rawnode_run_conf_case(mut raw, case)?
+    }
+}
+
+test "RawNode.restart emits only committed stable entries" {
+    let entries: Vec<raft.raftpb.Entry> = [
+        raft.raftpb.Entry { term: .Some(1), index: .Some(1) },
+        raft.raftpb.Entry { term: .Some(1), index: .Some(2), data: .Some(std.bytes.of_str("foo")) },
+    ]
+    let storage = storage_with_peers([1])?
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(1) }))
+    storage.append(entries)?
+    let raw = RawNode.new(test_config(1, storage))?
+    let ready = raw.ready()?
+    assert ready.soft_state is .None
+    assert ready.hard_state is .None
+    assert ready.entries.is_empty()
+    assert ready.committed_entries == [raft.raftpb.Entry { term: .Some(1), index: .Some(1) }]
+    assert ready.messages.is_empty() && ready.read_states.is_empty()
+    assert ready.snapshot is .None && !ready.must_sync
+    raw.advance(ready)?
+    assert !raw.has_ready()?
+}
+
+test "RawNode.restart from snapshot resumes after the snapshot index" {
+    let storage = MemoryStorage.new()
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), commit: .Some(3) }))
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2] }),
+            index: .Some(2),
+            term: .Some(1),
+        }),
+    })?
+    let entry = raft.raftpb.Entry { term: .Some(1), index: .Some(3), data: .Some(std.bytes.of_str("foo")) }
+    storage.append([entry.clone()])?
+    let raw = RawNode.new(test_config(1, storage))?
+    let ready = raw.ready()?
+    assert ready.soft_state is .None && ready.hard_state is .None
+    assert ready.entries.is_empty()
+    assert ready.committed_entries == [entry]
+    assert ready.messages.is_empty() && ready.read_states.is_empty()
+    assert ready.snapshot is .None && !ready.must_sync
+    raw.advance(ready)?
+    assert !raw.has_ready()?
+}
+
+test "RawNode.commit pagination after restart never skips an entry" {
+    let storage = IgnoreSizeHintMemStorage { inner: storage_with_peers([1])? }
+    storage.inner.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1), vote: .Some(1), commit: .Some(10) }))
+    let initial: Vec<raft.raftpb.Entry> = []
+    let size: u64 = 0
+    for i in 0..10 {
+        let entry = raft.raftpb.Entry {
+            term: .Some(1),
+            index: .Some(i + 1),
+            entry_type: .Some(.EntryNormal),
+            data: .Some(std.bytes.of_str("a")),
+        }
+        size += entry_encoding_size(entry)
+        initial.push(entry)
+    }
+    storage.inner.ents = initial
+    let max_size = size - entry_encoding_size(storage.inner.ents[9]) - 1
+    storage.inner.append([raft.raftpb.Entry {
+        term: .Some(1),
+        index: .Some(11),
+        entry_type: .Some(.EntryNormal),
+        data: .Some(std.bytes.of_str("boom")),
+    }])?
+    let config = Config<IgnoreSizeHintMemStorage> {
+        id: 1,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: max_size,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+    let raw = RawNode.new(config)?
+    let highest_applied: u64 = 0
+    let attempts: u64 = 0
+    while highest_applied != 11 && attempts < 16 {
+        let ready = raw.ready()?
+        let count = ready.committed_entries.len()
+        assert count > 0
+        let next = ready.committed_entries[0].index ?? 0
+        assert highest_applied == 0 || highest_applied + 1 == next
+        highest_applied = ready.committed_entries[count - 1].index ?? 0
+        raw.advance(ready)?
+        let _ = raw.step(raft.raftpb.Message {
+            message_type: .Some(.MsgHeartbeat),
+            to_id: .Some(1),
+            from_id: .Some(2),
+            term: .Some(1),
+            commit: .Some(11),
+        })?
+        attempts += 1
+    }
+    assert highest_applied == 11
+}
+
+test "RawNode.bounded log growth with partition matches upstream" {
+    let max_entries: u64 = 16
+    let data = std.bytes.of_str("testdata")
+    let test_entry = raft.raftpb.Entry { data: .Some(data.clone()) }
+    let max_entry_size = max_entries * payload_size(test_entry)
+    let config = test_config(1, storage_with_peers([1])?)
+    config.max_uncommitted_entries_size = max_entry_size
+    let raw = RawNode.new(config)?
+
+    let _ = raw.campaign()?
+    let attempts: u64 = 0
+    while attempts < 16 {
+        let ready = raw.ready()?
+        let committed = ready.committed_entries.len()
+        rawnode_persist_and_advance(mut raw, ready)?
+        if committed > 0 {
+            break
+        }
+        attempts += 1
+    }
+    assert attempts < 16
+
+    for _ in 0..1024 {
+        let _result: Option<StepOutcome> = try {
+            raw.propose(data.clone())?
+        }
+    }
+    assert raw.raft.uncommitted_size == max_entry_size
+
+    let ready = raw.ready()?
+    assert ready.entries.len() == max_entries
+    rawnode_persist_and_advance(mut raw, ready)?
+    assert raw.raft.uncommitted_size == max_entry_size
+
+    let ready = raw.ready()?
+    assert ready.entries.is_empty()
+    assert ready.committed_entries.len() == max_entries
+    raw.advance(ready)?
+    assert raw.raft.uncommitted_size == 0
+}
+
+test "RawNode.joint auto leave waits for leadership and resumes after re-election" {
+    let change = raft.raftpb.ConfChangeV2 {
+        changes: [raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }],
+        transition: .Some(.ConfChangeTransitionJointImplicit),
+    }
+    let expected = raft.raftpb.ConfState { voters: [1], voters_outgoing: [1], learners: [2], auto_leave: .Some(true) }
+    let expected_after = raft.raftpb.ConfState { voters: [1], learners: [2], auto_leave: .Some(false) }
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let _ = raw.campaign()?
+    let proposed = false
+    let result: Option<raft.raftpb.ConfState> = .None
+    let attempts: u64 = 0
+    while result is .None && attempts < 32 {
+        let ready = raw.ready()?
+        raw.raft.raft_log.storage.append(ready.entries)?
+        for entry in ready.committed_entries {
+            if (entry.entry_type ?? .EntryNormal) is .EntryConfChangeV2 {
+                let decoded = decode_conf_change(entry)?
+                let next_term = raw.raft.term + 1
+                let _ = raw.step(raft.raftpb.Message {
+                    message_type: .Some(.MsgHeartbeatResp),
+                    from_id: .Some(1),
+                    term: .Some(next_term),
+                })?
+                result = .Some(raw.apply_conf_change(decoded)?)
+            }
+        }
+        let leader = if ready.soft_state is .Some(state) { state.lead == raw.raft.id } else { false }
+        raw.advance(ready)?
+        if !proposed && leader {
+            let _ = raw.propose(std.bytes.of_str("somedata"))?
+            let _ = raw.propose_conf_change(.Some(.V2(change.clone())))?
+            proposed = true
+        }
+        attempts += 1
+    }
+    assert attempts < 32
+
+    let change_data = raft.raftpb.ConfChangeV2.encode(change)
+    let last_index = raw.raft.raft_log.storage.last_index()
+    let entries = raw.raft.raft_log.storage.entries(last_index - 1, last_index + 1, std.u64.MAX)?
+    assert entries.len() == 2
+    assert entries[0].data == .Some(std.bytes.of_str("somedata"))
+    assert (entries[1].entry_type ?? .EntryNormal) is .EntryConfChangeV2
+    assert entries[1].data == .Some(change_data)
+    let actual = result ?? fail RaftError.Message { message: "missing joint conf state" }
+    raft.raftpb.conf_state_equivalent(.Some(actual), .Some(expected))?
+    assert raw.raft.pending_conf_index == 0
+
+    let ready = raw.ready_without_accept()?
+    assert ready.entries.is_empty()
+    let _ = raw.campaign()?
+
+    let ready = raw.ready()?
+    rawnode_persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    rawnode_persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    rawnode_persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    raw.raft.raft_log.storage.append(ready.entries)?
+    assert ready.entries.len() == 1
+    assert (ready.entries[0].entry_type ?? .EntryNormal) is .EntryConfChangeV2
+    let leave = decode_conf_change(ready.entries[0])?
+    assert leave == .V2(raft.raftpb.ConfChangeV2 {})
+    let after = raw.apply_conf_change(leave)?
+    raft.raftpb.conf_state_equivalent(.Some(after), .Some(expected_after))?
+}

@@ -1,0 +1,522 @@
+namespace raft
+
+pub struct Unstable {
+    priv snapshot: Option<raft.raftpb.Snapshot> = .None
+    priv entries: Vec<raft.raftpb.Entry> = []
+    priv offset: u64 = 0
+    priv snapshot_in_progress: bool = false
+    priv offset_in_progress: u64 = 0
+}
+
+pub fn Unstable.new(offset: u64) -> Unstable {
+    Unstable { offset, offset_in_progress: offset }
+}
+
+pub fn Unstable.offset(unstable: Unstable) -> u64 {
+    unstable.offset
+}
+
+pub fn Unstable.entries_len(unstable: Unstable) -> u64 {
+    unstable.entries.len()
+}
+
+pub fn Unstable.offset_in_progress(unstable: Unstable) -> u64 {
+    unstable.offset_in_progress
+}
+
+pub fn Unstable.maybe_first_index(unstable: Unstable) -> Option<u64> {
+    if unstable.snapshot is .Some(snapshot) {
+        .Some(snapshot_index(snapshot).wrapping_add(1))
+    } else {
+        .None
+    }
+}
+
+pub fn Unstable.maybe_last_index(unstable: Unstable) -> Option<u64> {
+    if !unstable.entries.is_empty() {
+        return .Some(unstable.offset.wrapping_add(unstable.entries.len()).wrapping_sub(1))
+    }
+    if unstable.snapshot is .Some(snapshot) {
+        return .Some(snapshot_index(snapshot))
+    }
+    .None
+}
+
+pub fn Unstable.maybe_term(unstable: Unstable, index: u64) -> Option<u64> {
+    if index < unstable.offset {
+        if unstable.snapshot is .Some(snapshot) && snapshot_index(snapshot) == index {
+            return .Some(snapshot_term(snapshot))
+        }
+        return .None
+    }
+    if unstable.maybe_last_index() is .Some(last) {
+        if index > last {
+            return .None
+        }
+        return .Some(entry_term(unstable.entries[index.wrapping_sub(unstable.offset)]))
+    }
+    .None
+}
+
+pub fn Unstable.next_entries(unstable: Unstable) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    let in_progress = unstable.offset_in_progress.wrapping_sub(unstable.offset)
+    if in_progress > unstable.entries.len() {
+        fail .SliceOutOfBounds { lo: in_progress, hi: unstable.entries.len(), first: 0, last: unstable.entries.len() }
+    }
+    if in_progress == unstable.entries.len() {
+        return []
+    }
+    unstable.entries.slice(in_progress, unstable.entries.len())
+}
+
+pub fn Unstable.next_snapshot(unstable: Unstable) -> Option<raft.raftpb.Snapshot> {
+    if unstable.snapshot is .Some(snapshot) && !unstable.snapshot_in_progress {
+        return .Some(snapshot.clone())
+    }
+    .None
+}
+
+pub fn Unstable.accept_in_progress(mut unstable: Unstable) {
+    if !unstable.entries.is_empty() {
+        unstable.offset_in_progress = entry_index(unstable.entries[unstable.entries.len() - 1]).wrapping_add(1)
+    }
+    if unstable.snapshot is .Some(_) {
+        unstable.snapshot_in_progress = true
+    }
+}
+
+pub fn Unstable.stable_to(mut unstable: Unstable, id: EntryId) {
+    if unstable.maybe_term(id.index) is .Some(term) {
+        if id.index < unstable.offset || term != id.term {
+            return
+        }
+        let count = id.index.wrapping_add(1).wrapping_sub(unstable.offset)
+        unstable.entries = unstable.entries.slice(count, unstable.entries.len())
+        unstable.offset = id.index.wrapping_add(1)
+        unstable.offset_in_progress = std.num.max(unstable.offset_in_progress, unstable.offset)
+    }
+}
+
+pub fn Unstable.stable_snap_to(mut unstable: Unstable, index: u64) {
+    if unstable.snapshot is .Some(snapshot) && snapshot_index(snapshot) == index {
+        unstable.snapshot = .None
+        unstable.snapshot_in_progress = false
+    }
+}
+
+pub fn Unstable.restore(mut unstable: Unstable, snapshot: raft.raftpb.Snapshot) {
+    unstable.offset = snapshot_index(snapshot).wrapping_add(1)
+    unstable.offset_in_progress = unstable.offset
+    unstable.entries = []
+    unstable.snapshot = .Some(snapshot.clone())
+    unstable.snapshot_in_progress = false
+}
+
+pub fn Unstable.truncate_and_append(mut unstable: Unstable, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+    if entries.is_empty() {
+        fail .EmptyAppend
+    }
+    let from_index = entry_index(entries[0])
+    if from_index == unstable.offset.wrapping_add(unstable.entries.len()) {
+        for entry in entries {
+            unstable.entries.push(entry.clone())
+        }
+    } else if from_index <= unstable.offset {
+        unstable.entries = entries.slice(0, entries.len())
+        unstable.offset = from_index
+        unstable.offset_in_progress = unstable.offset
+    } else {
+        let kept = unstable.slice(unstable.offset, from_index)?
+        for entry in entries {
+            kept.push(entry.clone())
+        }
+        unstable.entries = kept
+        unstable.offset_in_progress = std.num.min(unstable.offset_in_progress, from_index)
+    }
+}
+
+pub fn Unstable.slice(unstable: Unstable, lo: u64, hi: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    unstable.must_check_out_of_bounds(lo, hi)?
+    unstable.entries.slice(lo.wrapping_sub(unstable.offset), hi.wrapping_sub(unstable.offset))
+}
+
+pub fn Unstable.must_check_out_of_bounds(unstable: Unstable, lo: u64, hi: u64) -> () fails { LogError } {
+    if lo > hi {
+        fail .InvalidSlice { lo, hi }
+    }
+    let upper = unstable.offset.wrapping_add(unstable.entries.len())
+    if lo < unstable.offset || hi > upper {
+        fail .SliceOutOfBounds { lo, hi, first: unstable.offset, last: upper }
+    }
+}
+
+pub fn unstable_canonical(unstable: Unstable) -> str {
+    let snapshot = if unstable.snapshot is .Some(value) {
+        std.text.to_hex(raft.raftpb.Snapshot.encode(value))
+    } else {
+        "None"
+    }
+    let entries = entries_canonical(unstable.entries)
+    "snapshot=$snapshot entries=$entries offset=${unstable.offset} snapshot_in_progress=${unstable.snapshot_in_progress} offset_in_progress=${unstable.offset_in_progress}"
+}
+
+pub struct RaftLog<S: Storage> {
+    pub storage: S
+    priv unstable: Unstable = Unstable {}
+    priv committed: u64 = 0
+    priv applying: u64 = 0
+    priv applied: u64 = 0
+    priv max_applying_ents_size: u64 = std.u64.MAX
+    priv applying_ents_size: u64 = 0
+    priv applying_ents_paused: bool = false
+}
+
+pub fn RaftLog.new<S: Storage>(move storage: S) -> RaftLog<S> fails { LogError } {
+    RaftLog.new_with_size(move storage, std.u64.MAX)?
+}
+
+pub fn RaftLog.new_with_size<S: Storage>(move storage: S, max_applying_ents_size: u64) -> RaftLog<S> fails { LogError } {
+    let first_index = Storage.first_index(storage)?
+    let last_index = Storage.last_index(storage)?
+    let unstable = Unstable {
+        offset: last_index.wrapping_add(1),
+        offset_in_progress: last_index.wrapping_add(1),
+    }
+    RaftLog {
+        storage,
+        unstable,
+        committed: first_index.wrapping_sub(1),
+        applying: first_index.wrapping_sub(1),
+        applied: first_index.wrapping_sub(1),
+        max_applying_ents_size,
+    }
+}
+
+pub fn RaftLog.string<S: Storage>(log: RaftLog<S>) -> str {
+    "committed=${log.committed}, applied=${log.applied}, applying=${log.applying}, unstable.offset=${log.unstable.offset}, unstable.offsetInProgress=${log.unstable.offset_in_progress}, len(unstable.Entries)=${log.unstable.entries.len()}"
+}
+
+pub fn RaftLog.first_index<S: Storage>(log: RaftLog<S>) -> u64 fails { LogError } {
+    if log.unstable.maybe_first_index() is .Some(index) {
+        return index
+    }
+    Storage.first_index(log.storage)?
+}
+
+pub fn RaftLog.last_index<S: Storage>(log: RaftLog<S>) -> u64 fails { LogError } {
+    if log.unstable.maybe_last_index() is .Some(index) {
+        return index
+    }
+    Storage.last_index(log.storage)?
+}
+
+pub fn RaftLog.term<S: Storage>(log: RaftLog<S>, index: u64) -> u64 fails { LogError } {
+    if log.unstable.maybe_term(index) is .Some(term) {
+        return term
+    }
+    if index.wrapping_add(1) < log.first_index()? {
+        fail .Compacted
+    }
+    if index > log.last_index()? {
+        fail .Unavailable
+    }
+    Storage.term(log.storage, index)?
+}
+
+pub fn RaftLog.match_term<S: Storage>(log: RaftLog<S>, id: EntryId) -> bool fails { LogError } {
+    let result = try log.term(id.index)
+    match result {
+        .Ok(term) => term == id.term
+        .Err(.Compacted | .Unavailable) => false
+        .Err(error) => fail error
+    }
+}
+
+pub fn RaftLog.last_entry_id<S: Storage>(log: RaftLog<S>) -> EntryId fails { LogError } {
+    let index = log.last_index()?
+    let term = log.term(index)?
+    EntryId { term, index }
+}
+
+pub fn RaftLog.is_up_to_date<S: Storage>(log: RaftLog<S>, their: EntryId) -> bool fails { LogError } {
+    let our = log.last_entry_id()?
+    their.term > our.term || (their.term == our.term && their.index >= our.index)
+}
+
+pub fn RaftLog.append<S: Storage>(mut log: RaftLog<S>, entries: Vec<raft.raftpb.Entry>) -> u64 fails { LogError } {
+    if entries.is_empty() {
+        return log.last_index()?
+    }
+    let after = entry_index(entries[0]).wrapping_sub(1)
+    if after < log.committed {
+        fail .AppendBeforeCommitted { after, committed: log.committed }
+    }
+    log.unstable.truncate_and_append(entries)?
+    log.last_index()?
+}
+
+pub fn RaftLog.find_conflict<S: Storage>(log: RaftLog<S>, entries: Vec<raft.raftpb.Entry>) -> u64 fails { LogError } {
+    for entry in entries {
+        let id = pb_entry_id(entry)
+        if !log.match_term(id)? {
+            return id.index
+        }
+    }
+    0
+}
+
+pub fn RaftLog.find_conflict_by_term<S: Storage>(log: RaftLog<S>, index: u64, term: u64) -> (u64, u64) fails { LogError } {
+    let current = index
+    while current > 0 {
+        let result = try log.term(current)
+        match result {
+            .Ok(our_term) => {
+                if our_term <= term {
+                    return (current, our_term)
+                }
+            }
+            .Err(.Compacted | .Unavailable) => return (current, 0)
+            .Err(error) => fail error
+        }
+        current -= 1
+    }
+    (0, 0)
+}
+
+pub fn RaftLog.maybe_append<S: Storage>(mut log: RaftLog<S>, slice: LogSlice, committed: u64) -> (u64, bool) fails { LogError } {
+    if !log.match_term(slice.prev)? {
+        return (0, false)
+    }
+    let last_new_index = slice.prev.index.wrapping_add(slice.entries.len())
+    let conflict = log.find_conflict(slice.entries)?
+    if conflict == 0 {
+    } else if conflict <= log.committed {
+        fail .ConflictWithCommitted { index: conflict, committed: log.committed }
+    } else {
+        let offset = slice.prev.index.wrapping_add(1)
+        let relative = conflict.wrapping_sub(offset)
+        if relative > slice.entries.len() {
+            fail .InvalidSlice { lo: relative, hi: slice.entries.len() }
+        }
+        log.append(slice.entries.slice(relative, slice.entries.len()))?
+    }
+    log.commit_to(std.num.min(committed, last_new_index))?
+    (last_new_index, true)
+}
+
+pub fn RaftLog.commit_to<S: Storage>(mut log: RaftLog<S>, target: u64) -> () fails { LogError } {
+    if log.committed < target {
+        let last = log.last_index()?
+        if last < target {
+            fail .CommitOutOfBounds { target, last }
+        }
+        log.committed = target
+    }
+}
+
+pub fn RaftLog.maybe_commit<S: Storage>(mut log: RaftLog<S>, id: EntryId) -> bool fails { LogError } {
+    if id.term != 0 && id.index > log.committed && log.match_term(id)? {
+        log.commit_to(id.index)?
+        return true
+    }
+    false
+}
+
+pub fn RaftLog.stable_to<S: Storage>(mut log: RaftLog<S>, id: EntryId) {
+    log.unstable.stable_to(id)
+}
+
+pub fn RaftLog.stable_snap_to<S: Storage>(mut log: RaftLog<S>, index: u64) {
+    log.unstable.stable_snap_to(index)
+}
+
+pub fn RaftLog.accept_unstable<S: Storage>(mut log: RaftLog<S>) {
+    log.unstable.accept_in_progress()
+}
+
+pub fn RaftLog.next_unstable_entries<S: Storage>(log: RaftLog<S>) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    log.unstable.next_entries()?
+}
+
+pub fn RaftLog.has_next_unstable_entries<S: Storage>(log: RaftLog<S>) -> bool fails { LogError } {
+    !log.next_unstable_entries()?.is_empty()
+}
+
+pub fn RaftLog.has_next_or_in_progress_unstable_entries<S: Storage>(log: RaftLog<S>) -> bool {
+    !log.unstable.entries.is_empty()
+}
+
+pub fn RaftLog.next_unstable_snapshot<S: Storage>(log: RaftLog<S>) -> Option<raft.raftpb.Snapshot> {
+    log.unstable.next_snapshot()
+}
+
+pub fn RaftLog.has_next_unstable_snapshot<S: Storage>(log: RaftLog<S>) -> bool {
+    log.unstable.next_snapshot() is .Some(_)
+}
+
+pub fn RaftLog.has_next_or_in_progress_snapshot<S: Storage>(log: RaftLog<S>) -> bool {
+    log.unstable.snapshot is .Some(_)
+}
+
+pub fn RaftLog.snapshot<S: Storage>(mut log: RaftLog<S>) -> raft.raftpb.Snapshot fails { LogError } {
+    if log.unstable.snapshot is .Some(snapshot) {
+        return snapshot.clone()
+    }
+    Storage.snapshot(mut log.storage)?
+}
+
+pub fn RaftLog.restore<S: Storage>(mut log: RaftLog<S>, snapshot: raft.raftpb.Snapshot) {
+    log.committed = snapshot_index(snapshot)
+    log.unstable.restore(snapshot)
+}
+
+pub fn RaftLog.max_appliable_index<S: Storage>(log: RaftLog<S>, allow_unstable: bool) -> u64 {
+    if allow_unstable {
+        log.committed
+    } else {
+        std.num.min(log.committed, log.unstable.offset.wrapping_sub(1))
+    }
+}
+
+pub fn RaftLog.has_next_committed_entries<S: Storage>(log: RaftLog<S>, allow_unstable: bool) -> bool {
+    if log.applying_ents_paused || log.has_next_or_in_progress_snapshot() {
+        return false
+    }
+    let lo = log.applying.wrapping_add(1)
+    let hi = log.max_appliable_index(allow_unstable).wrapping_add(1)
+    lo < hi
+}
+
+pub fn RaftLog.next_committed_entries<S: Storage>(log: RaftLog<S>, allow_unstable: bool) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    if log.applying_ents_paused || log.has_next_or_in_progress_snapshot() {
+        return []
+    }
+    let lo = log.applying.wrapping_add(1)
+    let hi = log.max_appliable_index(allow_unstable).wrapping_add(1)
+    if lo >= hi {
+        return []
+    }
+    let max_size = log.max_applying_ents_size.wrapping_sub(log.applying_ents_size)
+    if max_size == 0 {
+        fail .ApplyingSizeNotPositive { maximum: log.max_applying_ents_size, current: log.applying_ents_size, remaining: max_size }
+    }
+    log.slice(lo, hi, max_size)?
+}
+
+pub fn RaftLog.applied_to<S: Storage>(mut log: RaftLog<S>, index: u64, size: u64) -> () fails { LogError } {
+    if log.committed < index || index < log.applied {
+        fail .AppliedOutOfBounds { index, previous: log.applied, committed: log.committed }
+    }
+    log.applied = index
+    log.applying = std.num.max(log.applying, index)
+    log.applying_ents_size = if log.applying_ents_size > size {
+        log.applying_ents_size - size
+    } else {
+        0
+    }
+    log.applying_ents_paused = log.applying_ents_size >= log.max_applying_ents_size
+}
+
+pub fn RaftLog.accept_applying<S: Storage>(mut log: RaftLog<S>, index: u64, size: u64, allow_unstable: bool) -> () fails { LogError } {
+    if log.committed < index {
+        fail .ApplyingOutOfBounds { index, previous: log.applying, committed: log.committed }
+    }
+    log.applying = index
+    log.applying_ents_size = log.applying_ents_size.wrapping_add(size)
+    log.applying_ents_paused = log.applying_ents_size >= log.max_applying_ents_size || index < log.max_appliable_index(allow_unstable)
+}
+
+pub fn RaftLog.entries<S: Storage>(log: RaftLog<S>, index: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    if index > log.last_index()? {
+        return []
+    }
+    log.slice(index, log.last_index()?.wrapping_add(1), max_size)?
+}
+
+pub fn RaftLog.all_entries<S: Storage>(log: RaftLog<S>) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    loop {
+        let result = try log.entries(log.first_index()?, std.u64.MAX)
+        match result {
+            .Ok(entries) => return entries.clone()
+            .Err(.Compacted) => continue
+            .Err(error) => fail error
+        }
+    }
+}
+
+pub fn RaftLog.must_check_out_of_bounds<S: Storage>(log: RaftLog<S>, lo: u64, hi: u64) -> () fails { LogError } {
+    if lo > hi {
+        fail .InvalidSlice { lo, hi }
+    }
+    let first = log.first_index()?
+    if lo < first {
+        fail .Compacted
+    }
+    let last = log.last_index()?
+    let length = last.wrapping_add(1).wrapping_sub(first)
+    if hi > first.wrapping_add(length) {
+        fail .SliceOutOfBounds { lo, hi, first, last }
+    }
+}
+
+pub fn RaftLog.slice<S: Storage>(log: RaftLog<S>, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    log.must_check_out_of_bounds(lo, hi)?
+    if lo == hi {
+        return []
+    }
+    if lo >= log.unstable.offset {
+        return limit_size(log.unstable.slice(lo, hi)?, max_size)
+    }
+    let cut = std.num.min(hi, log.unstable.offset)
+    let entries = Storage.entries(log.storage, lo, cut, max_size)?
+    if hi <= log.unstable.offset {
+        return entries
+    }
+    if entries.len() < cut.wrapping_sub(lo) {
+        return entries
+    }
+    let size = ents_size(entries)
+    if size >= max_size {
+        return entries
+    }
+    let unstable = limit_size(log.unstable.slice(log.unstable.offset, hi)?, max_size.wrapping_sub(size))
+    if unstable.len() == 1 && size.wrapping_add(ents_size(unstable)) > max_size {
+        return entries
+    }
+    let combined = entries.slice(0, entries.len())
+    for entry in unstable {
+        combined.push(entry.clone())
+    }
+    combined
+}
+
+pub fn RaftLog.scan<S: Storage, E>(log: RaftLog<S>, lo: u64, hi: u64, page_size: u64, visit: |Vec<raft.raftpb.Entry>| -> () fails E) -> () fails { LogError, E } {
+    let current = lo
+    while current < hi {
+        let entries = log.slice(current, hi, page_size)?
+        if entries.is_empty() {
+            fail .EmptyScan { lo: current, hi }
+        }
+        visit(entries)?
+        current += entries.len()
+    }
+}
+
+pub fn zero_term_on_out_of_bounds(result: Result<u64, LogError>) -> u64 fails { LogError } {
+    match result {
+        .Ok(term) => term
+        .Err(.Compacted | .Unavailable) => 0
+        .Err(error) => fail error
+    }
+}
+
+pub fn raft_log_canonical<S: Storage>(log: RaftLog<S>) -> str {
+    let unstable = unstable_canonical(log.unstable)
+    "committed=${log.committed} applied=${log.applied} applying=${log.applying} max_applying_ents_size=${log.max_applying_ents_size} applying_ents_size=${log.applying_ents_size} applying_ents_paused=${log.applying_ents_paused} unstable=[$unstable]"
+}
+
+pub fn memory_raft_log_canonical(log: RaftLog<MemoryStorage>) -> str {
+    let log_state = raft_log_canonical(log)
+    let storage_state = memory_storage_canonical(log.storage)
+    "$log_state storage=[$storage_state]"
+}

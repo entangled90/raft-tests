@@ -1,0 +1,378 @@
+namespace raft.tracker
+
+priv fn buffer_inflights(size: u64, start: u64) -> Inflights {
+    let buffer: Vec<Inflight> = []
+    for _ in 0..size {
+        buffer.push(Inflight {})
+    }
+    Inflights { size, start, buffer }
+}
+
+priv fn assert_buffer(inflights: Inflights, indices: Vec<u64>, sizes: Vec<u64>) {
+    assert inflights.buffer.len() == indices.len()
+    assert indices.len() == sizes.len()
+    for i in 0..indices.len() {
+        assert inflights.buffer[i].index == indices[i]
+        assert inflights.buffer[i].bytes == sizes[i]
+    }
+}
+
+priv fn filled_inflights(size: u64, max_bytes: u64, count: u64) -> Inflights fails { TrackerError } {
+    let inflights = Inflights.new(size, max_bytes)
+    for i in 0..count {
+        inflights.add(i, 100 + i)?
+    }
+    inflights
+}
+
+priv fn full_add_rejected(mut inflights: Inflights) -> bool {
+    try {
+        inflights.add(100, 1024)?
+        false
+    } catch {
+        TrackerError.InflightsFull => true
+        TrackerError.UnhandledState { .. } | TrackerError.UnexpectedState | TrackerError.InvalidStateType { .. } => false
+    }
+}
+
+test "inflights add matches upstream physical buffers with and without rotation" {
+    let inflights = buffer_inflights(10, 0)
+    for i in 0..5 {
+        inflights.add(i, 100 + i)?
+    }
+    assert inflights.start == 0
+    assert inflights.count == 5
+    assert inflights.bytes == 510
+    assert_buffer(inflights, [0, 1, 2, 3, 4, 0, 0, 0, 0, 0], [100, 101, 102, 103, 104, 0, 0, 0, 0, 0])
+    for i in 5..10 {
+        inflights.add(i, 100 + i)?
+    }
+    assert inflights.count == 10
+    assert inflights.bytes == 1045
+    assert_buffer(inflights, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [100, 101, 102, 103, 104, 105, 106, 107, 108, 109])
+
+    let rotating = buffer_inflights(10, 5)
+    for i in 0..5 {
+        rotating.add(i, 100 + i)?
+    }
+    assert rotating.start == 5
+    assert rotating.count == 5
+    assert rotating.bytes == 510
+    assert_buffer(rotating, [0, 0, 0, 0, 0, 0, 1, 2, 3, 4], [0, 0, 0, 0, 0, 100, 101, 102, 103, 104])
+    for i in 5..10 {
+        rotating.add(i, 100 + i)?
+    }
+    assert rotating.start == 5
+    assert rotating.count == 10
+    assert rotating.bytes == 1045
+    assert_buffer(rotating, [5, 6, 7, 8, 9, 0, 1, 2, 3, 4], [105, 106, 107, 108, 109, 100, 101, 102, 103, 104])
+}
+
+test "inflights free le matches upstream window and rotation behavior" {
+    let inflights = filled_inflights(10, 0, 10)?
+    inflights.free_le(0)
+    assert inflights.start == 1
+    assert inflights.count == 9
+    assert inflights.bytes == 945
+    assert_buffer(inflights, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [100, 101, 102, 103, 104, 105, 106, 107, 108, 109])
+    inflights.free_le(4)
+    assert inflights.start == 5
+    assert inflights.count == 5
+    assert inflights.bytes == 535
+    inflights.free_le(8)
+    assert inflights.start == 9
+    assert inflights.count == 1
+    assert inflights.bytes == 109
+
+    for i in 10..15 {
+        inflights.add(i, 100 + i)?
+    }
+    inflights.free_le(12)
+    assert inflights.start == 3
+    assert inflights.count == 2
+    assert inflights.bytes == 227
+    assert_buffer(inflights, [10, 11, 12, 13, 14, 5, 6, 7, 8, 9], [110, 111, 112, 113, 114, 105, 106, 107, 108, 109])
+    inflights.free_le(14)
+    assert inflights.start == 0
+    assert inflights.count == 0
+    assert inflights.bytes == 0
+    assert_buffer(inflights, [10, 11, 12, 13, 14, 5, 6, 7, 8, 9], [110, 111, 112, 113, 114, 105, 106, 107, 108, 109])
+    inflights.free_le(0)
+    assert inflights.count == 0
+}
+
+test "inflights full boundaries match every upstream case" {
+    let cases: Vec<(u64, u64, u64, u64, u64)> = [
+        (0, 0, 0, 0, 0),
+        (1, 0, 1, 1, 2),
+        (1, 10, 1, 1, 2),
+        (15, 0, 15, 6, 22),
+        (8, 400, 4, 2, 7),
+        (8, 406, 4, 3, 8),
+        (15, 408, 5, 1, 6),
+    ]
+    for case in cases {
+        let inflights = Inflights.new(case.0, case.1)
+        for i in 0..case.2 {
+            assert !inflights.full()
+            inflights.add(i, 100 + i)?
+        }
+        assert inflights.full()
+        inflights.free_le(case.3)
+        for i in case.2..case.4 {
+            assert !inflights.full()
+            inflights.add(i, 100 + i)?
+        }
+        assert inflights.full()
+        assert full_add_rejected(mut inflights)
+    }
+}
+
+test "inflights reset does not leak bytes across epochs" {
+    let inflights = Inflights.new(10, 1000)
+    let index: u64 = 0
+    for _ in 0..100 {
+        inflights.reset()
+        for _ in 0..5 {
+            assert !inflights.full()
+            index += 1
+            inflights.add(index, 16)?
+        }
+        inflights.free_le(index - 2)
+        assert !inflights.full()
+        assert inflights.count == 2
+    }
+    inflights.free_le(index)
+    assert inflights.count == 0
+    assert inflights.bytes == 0
+}
+
+test "inflights clone owns an independent ring buffer" {
+    let original = filled_inflights(4, 0, 3)?
+    let cloned = original.clone()
+    original.free_le(1)
+    original.add(3, 103)?
+    assert cloned.count == 3
+    assert cloned.bytes == 303
+    assert_buffer(cloned, [0, 1, 2, 0], [100, 101, 102, 0])
+    assert original.count == 2
+}
+
+priv fn progress_with(state: StateType, r#match: u64, next: u64) -> Progress {
+    Progress {
+        state,
+        r#match,
+        next,
+        inflights: Inflights.new(256, 0),
+    }
+}
+
+test "progress string matches the upstream snapshot example" {
+    let inflights = Inflights.new(1, 0)
+    inflights.add(123, 1)?
+    let progress = Progress {
+        r#match: 1,
+        next: 2,
+        state: .StateSnapshot,
+        pending_snapshot: 123,
+        recent_active: false,
+        msg_app_flow_paused: true,
+        inflights,
+        is_learner: true,
+    }
+    assert progress.string()? == "StateSnapshot match=1 next=2 learner paused pendingSnap=123 inactive inflight=1[full]"
+}
+
+test "progress paused matches every upstream state case" {
+    let cases: Vec<(StateType, bool, bool)> = [
+        (.StateProbe, false, false),
+        (.StateProbe, true, true),
+        (.StateReplicate, false, false),
+        (.StateReplicate, true, true),
+        (.StateSnapshot, false, true),
+        (.StateSnapshot, true, true),
+    ]
+    for case in cases {
+        let progress = Progress {
+            state: case.0,
+            msg_app_flow_paused: case.1,
+            inflights: Inflights.new(256, 0),
+        }
+        assert progress.is_paused()? == case.2
+    }
+    let unknown = Progress { state: .Unknown { value: 9 }, inflights: Inflights.new(1, 0) }
+    let unexpected = try {
+        unknown.is_paused()?
+        false
+    } catch {
+        TrackerError.UnexpectedState => true
+        TrackerError.InflightsFull | TrackerError.UnhandledState { .. } | TrackerError.InvalidStateType { .. } => false
+    }
+    assert unexpected
+}
+
+test "progress update and rejection resume paused flow" {
+    let progress = Progress {
+        next: 2,
+        msg_app_flow_paused: true,
+        inflights: Inflights.new(256, 0),
+    }
+    assert progress.maybe_decr_to(1, 1)
+    assert !progress.msg_app_flow_paused
+    progress.msg_app_flow_paused = true
+    assert progress.maybe_update(2)
+    assert !progress.msg_app_flow_paused
+}
+
+test "progress become probe matches replicate and snapshot cases" {
+    let replicate = progress_with(.StateReplicate, 1, 5)
+    replicate.sent_commit = 10
+    replicate.become_probe()
+    assert replicate.state is .StateProbe
+    assert replicate.r#match == 1
+    assert replicate.next == 2
+    assert replicate.sent_commit == 1
+
+    let finished = progress_with(.StateSnapshot, 1, 5)
+    finished.pending_snapshot = 10
+    finished.become_probe()
+    assert finished.state is .StateProbe
+    assert finished.next == 11
+    assert finished.pending_snapshot == 0
+
+    let failed = progress_with(.StateSnapshot, 1, 5)
+    failed.become_probe()
+    assert failed.state is .StateProbe
+    assert failed.next == 2
+}
+
+test "progress become replicate and snapshot reset the expected fields" {
+    let replicate = progress_with(.StateProbe, 1, 5)
+    replicate.become_replicate()
+    assert replicate.state is .StateReplicate
+    assert replicate.r#match == 1
+    assert replicate.next == 2
+
+    let snapshot = progress_with(.StateProbe, 1, 5)
+    snapshot.become_snapshot(10)
+    assert snapshot.state is .StateSnapshot
+    assert snapshot.r#match == 1
+    assert snapshot.pending_snapshot == 10
+    assert snapshot.next == 11
+    assert snapshot.sent_commit == 10
+    assert snapshot.is_paused()?
+}
+
+test "progress maybe update matches every upstream case" {
+    let cases: Vec<(u64, u64, u64, bool)> = [
+        (2, 3, 5, false),
+        (3, 3, 5, false),
+        (4, 4, 5, true),
+        (5, 5, 6, true),
+    ]
+    for case in cases {
+        let progress = Progress { r#match: 3, next: 5 }
+        assert progress.maybe_update(case.0) == case.3
+        assert progress.r#match == case.1
+        assert progress.next == case.2
+    }
+}
+
+test "progress maybe decr matches every upstream case" {
+    let cases: Vec<(StateType, u64, u64, u64, u64, bool, u64)> = [
+        (.StateReplicate, 5, 10, 5, 5, false, 10),
+        (.StateReplicate, 5, 10, 4, 4, false, 10),
+        (.StateReplicate, 5, 10, 9, 9, true, 6),
+        (.StateProbe, 0, 0, 0, 0, false, 0),
+        (.StateProbe, 0, 10, 5, 5, false, 10),
+        (.StateProbe, 0, 10, 9, 9, true, 9),
+        (.StateProbe, 0, 2, 1, 1, true, 1),
+        (.StateProbe, 0, 1, 0, 0, true, 1),
+        (.StateProbe, 0, 10, 9, 2, true, 3),
+        (.StateProbe, 0, 10, 9, 0, true, 1),
+    ]
+    for case in cases {
+        let progress = Progress { state: case.0, r#match: case.1, next: case.2 }
+        assert progress.maybe_decr_to(case.3, case.4) == case.5
+        assert progress.r#match == case.1
+        assert progress.next == case.6
+    }
+}
+
+test "progress sent entries updates replication windows and probe pausing" {
+    let replicate = Progress {
+        next: 2,
+        state: .StateReplicate,
+        inflights: Inflights.new(2, 0),
+    }
+    replicate.sent_entries(2, 50)?
+    assert replicate.next == 4
+    assert replicate.inflights.count == 1
+    assert replicate.inflights.bytes == 50
+    assert !replicate.msg_app_flow_paused
+    replicate.sent_entries(1, 60)?
+    assert replicate.next == 5
+    assert replicate.inflights.count == 2
+    assert replicate.msg_app_flow_paused
+    let full = try {
+        replicate.sent_entries(1, 70)?
+        false
+    } catch {
+        TrackerError.InflightsFull => true
+        TrackerError.UnhandledState { .. } | TrackerError.UnexpectedState | TrackerError.InvalidStateType { .. } => false
+    }
+    assert full
+    assert replicate.next == 6
+
+    let probe = Progress { next: 2, state: .StateProbe, inflights: Inflights.new(2, 0) }
+    probe.sent_entries(0, 0)?
+    assert !probe.msg_app_flow_paused
+    probe.sent_entries(2, 20)?
+    assert probe.msg_app_flow_paused
+    assert probe.next == 2
+    assert probe.inflights.count == 0
+
+    let snapshot = Progress { state: .StateSnapshot, inflights: Inflights.new(2, 0) }
+    let unhandled = try {
+        snapshot.sent_entries(1, 1)?
+        false
+    } catch {
+        TrackerError.UnhandledState { state } => state is .StateSnapshot
+        TrackerError.InflightsFull | TrackerError.UnexpectedState | TrackerError.InvalidStateType { .. } => false
+    }
+    assert unhandled
+}
+
+test "progress commit bump and map strings preserve boundaries and sorted order" {
+    let progress = Progress { next: 5, sent_commit: 3 }
+    assert !progress.can_bump_commit(3)
+    assert progress.can_bump_commit(4)
+    progress.sent_commit = 4
+    assert !progress.can_bump_commit(5)
+    let wrapping = Progress { next: 0, sent_commit: 0 }
+    assert wrapping.can_bump_commit(1)
+
+    let progress_map: Map<u64, Progress> = Map.new()
+    progress_map.insert(10, progress_with(.StateProbe, 1, 2))
+    progress_map.insert(2, progress_with(.StateReplicate, 3, 4))
+    progress_map.insert(1, progress_with(.StateSnapshot, 5, 6))
+    assert progress_map_string(progress_map)? == "1: StateSnapshot match=5 next=6 paused inactive\n2: StateReplicate match=3 next=4 inactive\n10: StateProbe match=1 next=2 inactive\n"
+}
+
+test "state numbers and invalid states retain explicit diagnostics" {
+    for raw in 0..3 {
+        let state = state_from_number(raw)
+        assert state_number(state) == raw
+        assert state_string(state)? == state_display(state)
+    }
+    let unknown = state_from_number(99)
+    assert unknown == StateType.Unknown { value: 99 }
+    assert state_number(unknown) == 99
+    try {
+        state_string(unknown)?
+        assert false
+    } catch {
+        TrackerError.InvalidStateType { value } => assert value == 99
+        TrackerError.InflightsFull | TrackerError.UnhandledState { .. } | TrackerError.UnexpectedState => assert false
+    }
+}

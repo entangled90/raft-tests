@@ -1,0 +1,6 @@
+schema=bloody-raft-oracle-v1
+scenario=synthetic-log-v1
+seed=7
+append term=1 index=1 payload=10
+append term=1 index=2 payload=20
+commit index=2

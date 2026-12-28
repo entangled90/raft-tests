@@ -1,0 +1,246 @@
+namespace raft.interaction
+
+@derive(Eq)
+pub enum InteractionError {
+    MissingDirective
+    MissingSeparator
+    MalformedArgument
+    UnknownCommand { command: str }
+    UnknownArgument { argument: str }
+    InvalidNode { id: u64 }
+    StabilizationDidNotConverge
+    SnapshotAndEntries
+    Message { message: str }
+    Mismatch { path: str, line: u64, command: str, expected: str, actual: str }
+}
+
+impl std.Show for InteractionError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .MissingDirective => out.push("missing directive"),
+            .MissingSeparator => out.push("missing separator"),
+            .MalformedArgument => out.push("malformed argument"),
+            .UnknownCommand { command } => out.push("unknown command $command"),
+            .UnknownArgument { argument } => out.push("unknown argument $argument"),
+            .InvalidNode { id } => out.push("invalid node $id"),
+            .StabilizationDidNotConverge => out.push("stabilize did not converge"),
+            .SnapshotAndEntries => out.push("can't apply snapshot and entries at the same time"),
+            .Message { message } => out.push(message),
+            .Mismatch { path, line, command, expected, actual } => {
+                out.push("$path:$line: $command\nexpected:\n$expected\nactual:\n$actual")
+            }
+        }
+    }
+}
+
+pub struct FixtureCase {
+    pub directive: str
+    pub input: Vec<str>
+    pub expected: Vec<str>
+    pub line: u64
+}
+
+pub fn parse_fixture(text: str) -> Vec<FixtureCase> fails { InteractionError } {
+    let lines = text.lines()
+    let cases: Vec<FixtureCase> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        let directive_line = i + 1
+        let directive = line
+        i += 1
+        let input: Vec<str> = []
+        while i < lines.len() && lines[i].trim() != "----" {
+            input.push(lines[i].clone())
+            i += 1
+        }
+        if i == lines.len() {
+            fail .MissingSeparator
+        }
+        i += 1
+        let expected: Vec<str> = []
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            expected.push(lines[i].clone())
+            i += 1
+        }
+        cases.push(FixtureCase { directive, input, expected, line: directive_line })
+    }
+    if cases.is_empty() {
+        fail .MissingDirective
+    }
+    cases
+}
+
+priv fn logger_line(line: str) -> bool {
+    let trimmed = line.trim()
+    ["DEBUG ", "INFO ", "WARN ", "ERROR ", "FATAL "].any(|prefix: str| -> bool { trimmed.starts_with(prefix) })
+}
+
+pub fn canonical_expected(lines: Vec<str>) -> str {
+    let output: Vec<str> = []
+    for line in lines {
+        if logger_line(line) || line.trim().is_empty() {
+            continue
+        }
+        if line.trim().starts_with("ReadStates ") {
+            let indent = line[0..line.len() - line.trim().len()].clone()
+            output.push("${indent}ReadStates <non-deterministic pointer format>")
+        } else {
+            output.push(line.clone())
+        }
+    }
+    if output.is_empty() {
+        "ok"
+    } else {
+        std.text.join(output, "\n")
+    }
+}
+
+pub struct InteractionStorage {
+    priv memory: raft.MemoryStorage
+    priv history: Vec<raft.raftpb.Snapshot>
+}
+
+pub fn InteractionStorage.new(move snapshot: raft.raftpb.Snapshot, bootstrap: bool) -> InteractionStorage fails { raft.LogError } {
+    let memory = raft.MemoryStorage.new()
+    if bootstrap {
+        memory.apply_snapshot(snapshot)?
+    }
+    InteractionStorage { memory, history: [snapshot] }
+}
+
+pub fn InteractionStorage.initial_state(mut storage: InteractionStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) {
+    storage.memory.initial_state()
+}
+
+pub fn InteractionStorage.entries(storage: InteractionStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { raft.LogError } {
+    storage.memory.entries(lo, hi, max_size)?
+}
+
+pub fn InteractionStorage.term(storage: InteractionStorage, index: u64) -> u64 fails { raft.LogError } {
+    storage.memory.term(index)?
+}
+
+pub fn InteractionStorage.last_index(storage: InteractionStorage) -> u64 {
+    storage.memory.last_index()
+}
+
+pub fn InteractionStorage.first_index(storage: InteractionStorage) -> u64 {
+    storage.memory.first_index()
+}
+
+pub fn InteractionStorage.snapshot(storage: InteractionStorage) -> raft.raftpb.Snapshot {
+    if storage.history.is_empty() {
+        raft.raftpb.ensure_snapshot(.None)
+    } else {
+        storage.history[storage.history.len() - 1].clone()
+    }
+}
+
+pub fn InteractionStorage.set_hard_state(mut storage: InteractionStorage, state: Option<raft.raftpb.HardState>) {
+    storage.memory.set_hard_state(state)
+}
+
+pub fn InteractionStorage.append(mut storage: InteractionStorage, entries: Vec<raft.raftpb.Entry>) -> () fails { raft.LogError } {
+    storage.memory.append(entries)?
+}
+
+pub fn InteractionStorage.apply_snapshot(mut storage: InteractionStorage, snapshot: raft.raftpb.Snapshot) -> () fails { raft.LogError } {
+    storage.memory.apply_snapshot(snapshot)?
+}
+
+pub fn InteractionStorage.compact(mut storage: InteractionStorage, index: u64) -> () fails { raft.LogError } {
+    storage.memory.compact(index)?
+}
+
+pub fn InteractionStorage.push_history(mut storage: InteractionStorage, move snapshot: raft.raftpb.Snapshot) {
+    storage.history.push(snapshot)
+}
+
+impl raft.Storage for InteractionStorage {
+    fn initial_state(mut storage: InteractionStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) fails { raft.LogError } {
+        InteractionStorage.initial_state(mut storage)
+    }
+
+    fn entries(storage: InteractionStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { raft.LogError } {
+        InteractionStorage.entries(storage, lo, hi, max_size)?
+    }
+
+    fn term(storage: InteractionStorage, index: u64) -> u64 fails { raft.LogError } {
+        InteractionStorage.term(storage, index)?
+    }
+
+    fn last_index(storage: InteractionStorage) -> u64 fails { raft.LogError } {
+        InteractionStorage.last_index(storage)
+    }
+
+    fn first_index(storage: InteractionStorage) -> u64 fails { raft.LogError } {
+        InteractionStorage.first_index(storage)
+    }
+
+    fn snapshot(mut storage: InteractionStorage) -> raft.raftpb.Snapshot fails { raft.LogError } {
+        InteractionStorage.snapshot(storage)
+    }
+}
+
+@derive(Copy)
+pub struct NodeSettings {
+    pub async_storage_writes: bool = false
+    pub election_tick: i64 = 3
+    pub heartbeat_tick: i64 = 1
+}
+
+pub struct InteractionNode {
+    pub raw: raft.RawNode<InteractionStorage>
+    pub settings: NodeSettings
+    pub append_work: Vec<raft.raftpb.Message> = []
+    pub apply_work: Vec<raft.raftpb.Message> = []
+}
+
+pub struct InteractionEnv {
+    pub nodes: Vec<InteractionNode> = []
+    pub messages: Vec<raft.raftpb.Message> = []
+    priv quiet: bool = false
+    priv output: Vec<str> = []
+}
+
+pub fn InteractionEnv.new() -> InteractionEnv {
+    InteractionEnv {}
+}
+
+@derive(Copy)
+pub struct ReplaySummary {
+    pub cases: u64
+    pub commands: u64
+    pub behavioral_lines: u64
+    pub logger_lines: u64
+    pub read_state_lines: u64
+}
+
+pub fn replay_fixture(path: str) -> ReplaySummary needs { std.sys.Host } fails { raft.test_paths.PathError, std.sys.IoError, std.Malformed, InteractionError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let text = raft.test_paths.read_repository_text(path)?
+    let cases = parse_fixture(text)?
+    let env = InteractionEnv.new()
+    let summary = ReplaySummary { cases: cases.len(), commands: cases.len(), behavioral_lines: 0, logger_lines: 0, read_state_lines: 0 }
+    for case in cases {
+        for line in case.expected {
+            if logger_line(line) {
+                summary.logger_lines += 1
+            } else if line.trim().starts_with("ReadStates ") {
+                summary.read_state_lines += 1
+            } else if !line.trim().is_empty() {
+                summary.behavioral_lines += 1
+            }
+        }
+        let actual = execute_case(mut env, case)?
+        let expected = canonical_expected(case.expected)
+        if actual != expected {
+            fail .Mismatch { path: path.clone(), line: case.line, command: case.directive.clone(), expected, actual }
+        }
+    }
+    summary
+}

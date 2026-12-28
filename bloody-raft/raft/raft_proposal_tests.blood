@@ -1,0 +1,157 @@
+namespace raft
+
+priv fn proposal_case(network: TestNetwork, success: bool) -> () fails { RaftError, LogError } {
+    let owned_network = network.clone()
+    network_send_one(mut owned_network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut owned_network, proposal_message(std.bytes.of_str("somedata")))?
+    let expected = test_entries(1, [1, 1])
+    if success {
+        expected[1].data = .Some(std.bytes.of_str("somedata"))
+    }
+    for id in ids_by_size(owned_network.peers.len()) {
+        if network_is_node(owned_network, id) {
+            let node = network_node(owned_network, id)?
+            assert node.raft_log.last_index()? == if success { 2 } else { 0 }
+            assert node.raft_log.applied == 0
+            assert node.raft_log.applying == 0
+            if success {
+                assert node.raft_log.all_entries()? == expected
+            } else {
+                assert node.raft_log.all_entries()?.is_empty()
+            }
+        }
+    }
+    assert network_node(owned_network, 1)?.term == 1
+}
+
+test "M6 core proposal" {
+    proposal_case(network_new([.New, .New, .New], false)?, true)?
+    proposal_case(network_new([.New, .New, .Discard], false)?, true)?
+    proposal_case(network_new([.New, .Discard, .Discard], false)?, false)?
+    proposal_case(network_new([.New, .Discard, .Discard, .New], false)?, false)?
+    proposal_case(network_new([.New, .Discard, .Discard, .New, .New], false)?, true)?
+}
+
+priv fn proposal_proxy_case(network: TestNetwork) -> () fails { RaftError, LogError } {
+    let owned_network = network.clone()
+    network_send_one(mut owned_network, raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    })?
+    network_send_one(mut owned_network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }],
+    })?
+    let expected = test_entries(1, [1, 1])
+    expected[1].data = .Some(std.bytes.of_str("somedata"))
+    for id in ids_by_size(owned_network.peers.len()) {
+        if network_is_node(owned_network, id) {
+            let node = network_node(owned_network, id)?
+            assert node.raft_log.last_index()? == 2
+            assert node.raft_log.applied == 0
+            assert node.raft_log.applying == 0
+            assert node.raft_log.all_entries()? == expected
+        }
+    }
+    assert network_node(owned_network, 1)?.term == 1
+}
+
+test "M6 core proposal by proxy" {
+    proposal_proxy_case(network_new([.New, .New, .New], false)?)?
+    proposal_proxy_case(network_new([.New, .New, .Discard], false)?)?
+}
+
+priv struct CommitCase {
+    matches: Vec<u64>
+    logs: Vec<raft.raftpb.Entry>
+    term: u64
+    expected: u64
+}
+
+test "M6 core commit matches every upstream quorum case" {
+    let cases: Vec<CommitCase> = [
+        CommitCase { matches: [1], logs: test_entries(1, [1]), term: 1, expected: 1 },
+        CommitCase { matches: [1], logs: test_entries(1, [1]), term: 2, expected: 0 },
+        CommitCase { matches: [2], logs: test_entries(1, [1, 2]), term: 2, expected: 2 },
+        CommitCase { matches: [1], logs: test_entries(1, [2]), term: 2, expected: 1 },
+        CommitCase { matches: [2, 1, 1], logs: test_entries(1, [1, 2]), term: 1, expected: 1 },
+        CommitCase { matches: [2, 1, 1], logs: test_entries(1, [1, 1]), term: 2, expected: 0 },
+        CommitCase { matches: [2, 1, 2], logs: test_entries(1, [1, 2]), term: 2, expected: 2 },
+        CommitCase { matches: [2, 1, 2], logs: test_entries(1, [1, 1]), term: 2, expected: 0 },
+        CommitCase { matches: [2, 1, 1, 1], logs: test_entries(1, [1, 2]), term: 1, expected: 1 },
+        CommitCase { matches: [2, 1, 1, 1], logs: test_entries(1, [1, 1]), term: 2, expected: 0 },
+        CommitCase { matches: [2, 1, 1, 2], logs: test_entries(1, [1, 2]), term: 1, expected: 1 },
+        CommitCase { matches: [2, 1, 1, 2], logs: test_entries(1, [1, 1]), term: 2, expected: 0 },
+        CommitCase { matches: [2, 1, 2, 2], logs: test_entries(1, [1, 2]), term: 2, expected: 2 },
+        CommitCase { matches: [2, 1, 2, 2], logs: test_entries(1, [1, 1]), term: 2, expected: 0 },
+    ]
+    for case in cases {
+        let storage = storage_with_peers([1])?
+        storage.append(case.logs.clone())?
+        storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(case.term) }))
+        let node = Raft.new(test_config(1, storage))?
+        for index in 0..case.matches.len() {
+            let id = index + 1
+            if id > 1 {
+                let change = raft.raftpb.conf_change_v1_as_v2(raft.raftpb.ConfChange {
+                    change_type: .Some(.ConfChangeAddNode), node_id: .Some(id),
+                })
+                let _ = node.apply_conf_change(change)?
+            }
+            if node.trk.progress.get_cloned(id) is .Some(progress) {
+                progress.r#match = case.matches[index]
+                progress.next = case.matches[index] + 1
+                node.trk.progress.insert(id, progress)
+            }
+        }
+        let _ = node.maybe_commit()?
+        assert node.raft_log.committed == case.expected
+    }
+}
+
+@derive(Copy)
+priv struct TimeoutProbabilityCase {
+    elapsed: u64
+    expected_tenths: u64
+    round: bool
+}
+
+test "M6 core past election timeout probabilities" {
+    let cases: Vec<TimeoutProbabilityCase> = [
+        TimeoutProbabilityCase { elapsed: 5, expected_tenths: 0, round: false },
+        TimeoutProbabilityCase { elapsed: 10, expected_tenths: 1, round: true },
+        TimeoutProbabilityCase { elapsed: 13, expected_tenths: 4, round: true },
+        TimeoutProbabilityCase { elapsed: 15, expected_tenths: 6, round: true },
+        TimeoutProbabilityCase { elapsed: 18, expected_tenths: 9, round: true },
+        TimeoutProbabilityCase { elapsed: 20, expected_tenths: 10, round: false },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1])?
+        node.election_elapsed = case.elapsed
+        let count: u64 = 0
+        for _ in 0..10000 {
+            node.reset_randomized_election_timeout()
+            if node.past_election_timeout() {
+                count += 1
+            }
+        }
+        if case.round {
+            assert (count + 500) / 1000 == case.expected_tenths
+        } else {
+            assert count == case.expected_tenths * 1000
+        }
+    }
+}
+
+test "M6 core step ignores old term messages" {
+    let node = new_test_raft(1, [1])?
+    node.term = 2
+    let outcome = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgApp), term: .Some(1),
+    }))?
+    assert node.term == 2
+    assert node.state is .StateFollower
+    assert node.raft_log.last_index()? == 0
+    assert outcome.messages.is_empty() && outcome.messages_after_append.is_empty()
+}

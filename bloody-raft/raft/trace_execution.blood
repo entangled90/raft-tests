@@ -1,0 +1,198 @@
+namespace raft.trace_execution
+
+priv fn config_with_peers(id: u64, peers: Vec<u64>, trace_enabled: bool) -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers.clone(), auto_leave: .Some(false) }),
+        }),
+    })?
+    raft.Config {
+        id,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+        trace_enabled,
+    }
+}
+
+priv fn config(trace_enabled: bool) -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    config_with_peers(1, [1], trace_enabled)?
+}
+
+priv fn persist_and_advance(mut raw: raft.RawNode<raft.MemoryStorage>, ready: raft.Ready) -> () fails { raft.RawNodeError, raft.LogError } {
+    if !raft.is_empty_hard_state(ready.hard_state) {
+        raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    }
+    if !raft.is_empty_snap(ready.snapshot) {
+        raw.raft.raft_log.storage.apply_snapshot(ready.snapshot.clone().unwrap_or(raft.raftpb.Snapshot {}))?
+    } else {
+        raw.raft.raft_log.storage.append(ready.entries)?
+    }
+    raw.advance(ready)?
+}
+
+priv fn single_events() -> Vec<raft.TracingEvent> fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let raw = raft.RawNode.new(config(true)?)?
+    let _ = raw.campaign()?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    let _ = raw.propose(std.bytes.of_str("x"))?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    raw.take_trace_events()
+}
+
+priv fn single_ndjson() -> str needs { raft.TraceLogger } fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.TraceError } {
+    raft.trace_events_ndjson(single_events()?)?
+}
+
+priv fn apply_committed(mut raw: raft.RawNode<raft.MemoryStorage>, entries: Vec<raft.raftpb.Entry>) -> () fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    for entry in entries {
+        let entry_type = entry.entry_type ?? .EntryNormal
+        if entry_type is .EntryConfChange {
+            let change = raft.raftpb.ConfChange.decode(entry.data.clone() ?? [], proto.Options.standard())?
+            let _ = raw.apply_conf_change(.V1(change))?
+        } else if entry_type is .EntryConfChangeV2 {
+            let change = raft.raftpb.ConfChangeV2.decode(entry.data.clone() ?? [], proto.Options.standard())?
+            let _ = raw.apply_conf_change(.V2(change))?
+        }
+    }
+}
+
+priv fn persist_apply_advance(mut raw: raft.RawNode<raft.MemoryStorage>, ready: raft.Ready) -> () fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    if !raft.is_empty_hard_state(ready.hard_state) {
+        raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    }
+    if !raft.is_empty_snap(ready.snapshot) {
+        raw.raft.raft_log.storage.apply_snapshot(ready.snapshot.clone().unwrap_or(raft.raftpb.Snapshot {}))?
+    } else {
+        raw.raft.raft_log.storage.append(ready.entries)?
+    }
+    apply_committed(mut raw, ready.committed_entries)?
+    raw.advance(ready)?
+}
+
+priv fn confchange_events() -> Vec<raft.TracingEvent> fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError, proto.Error } {
+    let raw = raft.RawNode.new(config(true)?)?
+    let _ = raw.campaign()?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    persist_and_advance(mut raw, ready)?
+    let change = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddNode), node_id: .Some(2) }
+    let _ = raw.propose_conf_change(.Some(.V1(change)))?
+    let ready = raw.ready()?
+    persist_apply_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    persist_apply_advance(mut raw, ready)?
+    let ready = raw.ready()?
+    persist_apply_advance(mut raw, ready)?
+    raw.take_trace_events()
+}
+
+priv fn confchange_ndjson() -> str needs { raft.TraceLogger } fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError, proto.Error, raft.TraceError } {
+    raft.trace_events_ndjson(confchange_events()?)?
+}
+
+priv fn clear_messages(mut node: raft.Raft<raft.MemoryStorage>) {
+    node.msgs = []
+    node.msgs_after_append = []
+}
+
+priv fn drain(mut node: raft.Raft<raft.MemoryStorage>, mut events: Vec<raft.TracingEvent>) {
+    for event in node.take_trace_events() {
+        events.push(event.clone())
+    }
+}
+
+priv fn cluster_events() -> Vec<raft.TracingEvent> fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let events: Vec<raft.TracingEvent> = []
+    let one = raft.Raft.new(config_with_peers(1, [1, 2, 3], true)?)?
+    let two = raft.Raft.new(config_with_peers(2, [1, 2, 3], true)?)?
+    let three = raft.Raft.new(config_with_peers(3, [1, 2, 3], true)?)?
+    drain(mut one, mut events)
+    drain(mut two, mut events)
+    drain(mut three, mut events)
+    let _ = one.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+    drain(mut one, mut events)
+    let vote_two = one.msgs[0].clone()
+    let vote_three = one.msgs[1].clone()
+    let self_vote = one.msgs_after_append[0].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(vote_two))?
+    drain(mut two, mut events)
+    let two_vote_response = two.msgs_after_append[0].clone()
+    clear_messages(mut two)
+    let _ = three.step(.Some(vote_three))?
+    drain(mut three, mut events)
+    clear_messages(mut three)
+    let _ = one.step(.Some(self_vote))?
+    drain(mut one, mut events)
+    let _ = one.step(.Some(two_vote_response))?
+    drain(mut one, mut events)
+    let append_two = one.msgs[0].clone()
+    let append_three = one.msgs[1].clone()
+    let self_append = one.msgs_after_append[one.msgs_after_append.len() - 1].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(append_two))?
+    drain(mut two, mut events)
+    let two_append_response = two.msgs_after_append[0].clone()
+    clear_messages(mut two)
+    let _ = three.step(.Some(append_three))?
+    drain(mut three, mut events)
+    let three_append_response = three.msgs_after_append[0].clone()
+    clear_messages(mut three)
+    let _ = one.step(.Some(self_append))?
+    drain(mut one, mut events)
+    let _ = one.step(.Some(two_append_response))?
+    drain(mut one, mut events)
+    let commit_two = one.msgs[0].clone()
+    clear_messages(mut one)
+    let _ = two.step(.Some(commit_two))?
+    drain(mut two, mut events)
+    clear_messages(mut two)
+    let _ = one.step(.Some(three_append_response))?
+    drain(mut one, mut events)
+    let commit_three = one.msgs[0].clone()
+    clear_messages(mut one)
+    let _ = three.step(.Some(commit_three))?
+    drain(mut three, mut events)
+    clear_messages(mut three)
+    events
+}
+
+priv fn cluster_ndjson() -> str needs { raft.TraceLogger } fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.TraceError } {
+    raft.trace_events_ndjson(cluster_events()?)?
+}
+
+priv fn run() -> u8 needs { std.sys.Host, raft.TraceLogger } fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError, proto.Error, raft.TraceError } {
+    let args = std.os.args()
+    if args.len() != 1 || (args[0] != "single" && args[0] != "cluster" && args[0] != "confchange") {
+        std.sys.Stdio.eprintln("usage: blood-trace-execution single|cluster|confchange")
+        return 2u8
+    }
+    let output = if args[0] == "cluster" { cluster_ndjson()? } else if args[0] == "confchange" { confchange_ndjson()? } else { single_ndjson()? }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-trace-execution: I/O failure")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError, raft.raftpb.ConfChangeError, proto.Error, raft.TraceError } {
+    provide { raft.TraceLogger.NDJSON } {
+        run()?
+    }
+}

@@ -1,0 +1,22 @@
+schema=bloody-raft-m1-v1
+scenario=boundaries
+seed=0
+logslice label=empty-max valid=true leader-term=4 prev-index=18446744073709551615 prev-term=4 last-index=18446744073709551615 last-entry-index=18446744073709551615 last-entry-term=4
+logslice label=wrap-valid valid=true leader-term=8 prev-index=18446744073709551614 prev-term=4 last-index=0 last-entry-index=0 last-entry-term=6
+logslice label=wrap-gap valid=false error=leader term 8: entries {term:5 index:18446744073709551615} and {term:6 index:1} not consistent
+logslice label=newer-empty valid=false error=leader term 3: entry {term:4 index:7} has a newer term
+parse label=plus ok=false error=strconv.ParseUint: parsing "+1": invalid syntax
+parse label=negative ok=false error=strconv.ParseUint: parsing "-1": invalid syntax
+parse label=underscore ok=false error=strconv.ParseUint: parsing "1_0": invalid syntax
+parse label=leading-zeroes ok=true changes=v1 count=1
+parse label=max ok=true changes=v18446744073709551615 count=1
+parse label=overflow ok=false error=strconv.ParseUint: parsing "18446744073709551616": value out of range
+parse label=overflow-before-syntax ok=false error=strconv.ParseUint: parsing "18446744073709551616x": value out of range
+parse label=quoted ok=false error=strconv.ParseUint: parsing "\"1": invalid syntax
+parse label=backslash ok=false error=strconv.ParseUint: parsing "\\1": invalid syntax
+parse label=newline ok=false error=strconv.ParseUint: parsing "\n1": invalid syntax
+parse label=tab ok=false error=strconv.ParseUint: parsing "\t1": invalid syntax
+parse label=nul ok=false error=strconv.ParseUint: parsing "\x001": invalid syntax
+parse label=bell ok=false error=strconv.ParseUint: parsing "\a1": invalid syntax
+parse label=printable-unicode ok=false error=strconv.ParseUint: parsing "é1": invalid syntax
+parse label=emoji ok=false error=strconv.ParseUint: parsing "😀1": invalid syntax

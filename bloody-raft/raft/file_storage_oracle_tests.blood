@@ -1,0 +1,12 @@
+namespace raft.file_storage_oracle
+
+test "file storage oracle wires every public operation and repeats deterministically" {
+    provide { std.os.Libc } {
+        let output = run()?
+        assert output == run()?
+        assert output.starts_with("schema=bloody-raft-file-storage-v1\nempty-initial-none=true\n")
+        assert output.contains("first=3 last=3 term=4\n")
+        assert output.contains("path=true\n")
+        assert output.contains(std.text.to_hex(std.bytes.of_str("replacement")))
+    }
+}

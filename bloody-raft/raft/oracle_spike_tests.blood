@@ -1,0 +1,37 @@
+namespace raft.oracle_spike
+
+test "synthetic scenario has stable canonical output" {
+    provide { std.sys.Host } {
+        let text = raft.test_paths.read_repository_text("scripts/oracle/testdata/synthetic_log_v1.scenario")?
+        let output = run_scenario(text)?
+        let lines: Vec<str> = [
+            "schema=bloody-raft-oracle-v1",
+            "scenario=synthetic-log-v1",
+            "seed=7",
+            "state.term=1",
+            "state.commit=2",
+            "state.entries=2",
+            "entry index=1 term=1 payload=10",
+            "entry index=2 term=1 payload=20",
+            "effects=3",
+            "effect ordinal=1 kind=append index=1 term=1 payload=10",
+            "effect ordinal=2 kind=append index=2 term=1 payload=20",
+            "effect ordinal=3 kind=commit index=2 term=0 payload=0",
+        ]
+        let expected = std.text.join(lines, "\n")
+        assert output == "${expected}\n"
+        assert run_scenario(text)? == output
+    }
+}
+
+test "synthetic scenario rejects noncontiguous appends" {
+    let text = "schema=bloody-raft-oracle-v1\nscenario=synthetic-log-v1\nseed=7\nappend term=1 index=2 payload=10\n"
+    let result: u64 = try {
+        run_scenario(text)?
+        0
+    } catch {
+        OracleError.InvalidIndex => 1
+        OracleError.UnsupportedSchema | OracleError.InvalidScenario | OracleError.InvalidOperation | OracleError.InvalidCommit => 2
+    }
+    assert result == 1
+}

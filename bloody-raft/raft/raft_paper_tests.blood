@@ -1,0 +1,635 @@
+namespace raft
+
+test "M6 paper servers update to a newer term and revert to follower" {
+    for state in [StateType.StateFollower, StateType.StateCandidate, StateType.StateLeader] {
+        let node = new_test_raft(1, [1, 2, 3])?
+        match state {
+            .StateFollower => node.become_follower(1, 2)?
+            .StateCandidate => node.become_candidate()?
+            .StateLeader => {
+                node.become_candidate()?
+                node.become_leader()?
+            }
+            .StatePreCandidate | .Unknown { .. } => fail RaftError.Message { message: "unexpected state" }
+        }
+        let _ = node.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgApp), term: .Some(2), from_id: .Some(2),
+        }))?
+        assert node.term == 2
+        assert node.state is .StateFollower
+    }
+}
+
+test "M6 paper stale term messages are ignored" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.load_state(raft.raftpb.HardState { term: .Some(2) })?
+    node.lead = 2
+    let outcome = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgApp), term: .Some(1), from_id: .Some(2),
+        entries: [raft.raftpb.Entry { term: .Some(1), index: .Some(1) }],
+    }))?
+    assert node.term == 2 && node.state is .StateFollower && node.lead == 2
+    assert node.raft_log.last_index()? == 0
+    assert outcome.messages.is_empty() && outcome.messages_after_append.is_empty()
+}
+
+test "M6 paper servers start as followers" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    assert node.state is .StateFollower
+}
+
+test "M6 paper leader heartbeat tick broadcasts empty heartbeats" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.become_candidate()?
+    node.become_leader()?
+    for i in 0..10 {
+        let accepted = append_entry(mut node, [raft.raftpb.Entry { index: .Some(i + 1) }])?
+        assert accepted
+    }
+    let _ = node.tick()?
+    let messages = read_test_messages(mut node)?
+    let expected = [
+        raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(2), term: .Some(1),
+            message_type: .Some(.MsgHeartbeat), commit: .Some(0),
+        },
+        raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(3), term: .Some(1),
+            message_type: .Some(.MsgHeartbeat), commit: .Some(0),
+        },
+    ]
+    assert messages == expected
+}
+
+test "M6 paper followers and candidates start a new election after timeout" {
+    for state in [StateType.StateFollower, StateType.StateCandidate] {
+        let node = new_test_raft(1, [1, 2, 3])?
+        if state is .StateFollower {
+            node.become_follower(1, 2)?
+        } else {
+            node.become_candidate()?
+        }
+        for _ in 1..20 {
+            let _ = node.tick()?
+        }
+        let messages = read_test_messages(mut node)?
+        assert node.term == 2
+        assert node.state is .StateCandidate
+        assert node.trk.votes.lookup(node.id) == .Some(true)
+        let expected = [
+            raft.raftpb.Message {
+                from_id: .Some(1), to_id: .Some(2), term: .Some(2),
+                message_type: .Some(.MsgVote), index: .Some(0), log_term: .Some(0),
+            },
+            raft.raftpb.Message {
+                from_id: .Some(1), to_id: .Some(3), term: .Some(2),
+                message_type: .Some(.MsgVote), index: .Some(0), log_term: .Some(0),
+            },
+        ]
+        assert messages == expected
+    }
+}
+
+priv struct ElectionCase {
+    size: u64
+    votes: Vec<(u64, bool)>
+    expected: StateType
+}
+
+test "M6 paper one round of vote RPCs covers win loss and undecided outcomes" {
+    let cases = [
+        ElectionCase { size: 1, votes: [], expected: .StateLeader },
+        ElectionCase { size: 3, votes: [(2, true), (3, true)], expected: .StateLeader },
+        ElectionCase { size: 3, votes: [(2, true)], expected: .StateLeader },
+        ElectionCase { size: 5, votes: [(2, true), (3, true), (4, true), (5, true)], expected: .StateLeader },
+        ElectionCase { size: 5, votes: [(2, true), (3, true), (4, true)], expected: .StateLeader },
+        ElectionCase { size: 5, votes: [(2, true), (3, true)], expected: .StateLeader },
+        ElectionCase { size: 3, votes: [(2, false), (3, false)], expected: .StateFollower },
+        ElectionCase { size: 5, votes: [(2, false), (3, false), (4, false), (5, false)], expected: .StateFollower },
+        ElectionCase { size: 5, votes: [(2, true), (3, false), (4, false), (5, false)], expected: .StateFollower },
+        ElectionCase { size: 3, votes: [], expected: .StateCandidate },
+        ElectionCase { size: 5, votes: [(2, true)], expected: .StateCandidate },
+        ElectionCase { size: 5, votes: [(2, false), (3, false)], expected: .StateCandidate },
+        ElectionCase { size: 5, votes: [], expected: .StateCandidate },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, ids_by_size(case.size))?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+        }))?
+        let _ = read_test_messages(mut node)?
+        for vote in case.votes {
+            let _ = node.step(.Some(raft.raftpb.Message {
+                from_id: .Some(vote.0), to_id: .Some(1), term: .Some(node.term),
+                message_type: .Some(.MsgVoteResp), reject: .Some(!vote.1),
+            }))?
+        }
+        assert node.state == case.expected
+        assert node.term == 1
+    }
+}
+
+@derive(Copy)
+priv struct FollowerVoteCase {
+    vote: u64
+    next_vote: u64
+    reject: bool
+}
+
+test "M6 paper followers vote at most once per term" {
+    let cases = [
+        FollowerVoteCase { vote: NONE, next_vote: 2, reject: false },
+        FollowerVoteCase { vote: NONE, next_vote: 3, reject: false },
+        FollowerVoteCase { vote: 2, next_vote: 2, reject: false },
+        FollowerVoteCase { vote: 3, next_vote: 3, reject: false },
+        FollowerVoteCase { vote: 2, next_vote: 3, reject: true },
+        FollowerVoteCase { vote: 3, next_vote: 2, reject: true },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        node.load_state(raft.raftpb.HardState { term: .Some(1), vote: .Some(case.vote) })?
+        let messages = read_test_messages(mut node)?
+        assert messages.is_empty()
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(case.next_vote), to_id: .Some(1), term: .Some(1),
+            message_type: .Some(.MsgVote),
+        }))?
+        let messages = read_test_messages(mut node)?
+        let expected = raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(case.next_vote), term: .Some(1),
+            message_type: .Some(.MsgVoteResp), reject: if case.reject { .Some(true) } else { .None },
+        }
+        assert messages == [expected]
+    }
+}
+
+test "M6 paper candidates fall back when a leader append arrives" {
+    for term in [1u64, 2] {
+        let node = new_test_raft(1, [1, 2, 3])?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+        }))?
+        assert node.state is .StateCandidate
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), term: .Some(term), message_type: .Some(.MsgApp),
+        }))?
+        assert node.state is .StateFollower
+        assert node.term == term
+    }
+}
+
+test "M6 paper follower and candidate election timeouts cover the full randomized range" {
+    for state in [StateType.StateFollower, StateType.StateCandidate] {
+        let node = new_test_raft(1, [1, 2, 3])?
+        let timeouts: Set<u64> = Set.new()
+        for _ in 0..500 {
+            if state is .StateFollower {
+                node.become_follower(node.term + 1, 2)?
+            } else {
+                node.become_candidate()?
+            }
+            let time: u64 = 0
+            loop {
+                let messages = read_test_messages(mut node)?
+                if !messages.is_empty() {
+                    break
+                }
+                let _ = node.tick()?
+                time += 1
+            }
+            timeouts.insert(time)
+        }
+        for expected in 10..20 {
+            assert timeouts.contains(expected)
+        }
+    }
+}
+
+test "M6 paper independent election timeouts have a bounded conflict rate" {
+    for state in [StateType.StateFollower, StateType.StateCandidate] {
+        let ids = ids_by_size(5)
+        let nodes: Vec<Raft<MemoryStorage>> = []
+        for id in ids {
+            let storage = storage_with_peers(ids_by_size(5))?
+            let config = test_config(id, storage)
+            config.random_seed = 5489 + id
+            nodes.push(Raft.new(config)?)
+        }
+        let conflicts: u64 = 0
+        for _ in 0..1000 {
+            for node in mut nodes {
+                if state is .StateFollower {
+                    node.become_follower(node.term + 1, NONE)?
+                } else {
+                    node.become_candidate()?
+                }
+            }
+            let timeout_count: u64 = 0
+            while timeout_count == 0 {
+                for node in mut nodes {
+                    let _ = node.tick()?
+                    let messages = read_test_messages(mut node)?
+                    if !messages.is_empty() {
+                        timeout_count += 1
+                    }
+                }
+            }
+            if timeout_count > 1 {
+                conflicts += 1
+            }
+        }
+        assert conflicts <= 300
+    }
+}
+
+priv fn paper_entry(index: u64, term: u64, data: str) -> raft.raftpb.Entry {
+    raft.raftpb.Entry {
+        index: .Some(index),
+        term: .Some(term),
+        data: .Some(std.bytes.of_str(data)),
+    }
+}
+
+test "M6 paper leader appends and broadcasts client proposals" {
+    let storage = storage_with_peers([1, 2, 3])?
+    let node = Raft.new(test_config(1, storage))?
+    node.become_candidate()?
+    node.become_leader()?
+    commit_noop_entry(mut node)?
+    let last = node.raft_log.last_index()?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [paper_entry(0, 0, "some data")],
+    }))?
+    assert node.raft_log.last_index()? == last + 1
+    assert node.raft_log.committed == last
+    let messages = read_test_messages(mut node)?
+    let entries: Vec<raft.raftpb.Entry> = [raft.raftpb.Entry {
+        index: .Some(last + 1), term: .Some(1), data: .Some(std.bytes.of_str("some data")),
+    }]
+    let expected = [
+        raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(2), term: .Some(1), message_type: .Some(.MsgApp),
+            index: .Some(last), log_term: .Some(1), entries: entries.clone(), commit: .Some(last),
+        },
+        raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(3), term: .Some(1), message_type: .Some(.MsgApp),
+            index: .Some(last), log_term: .Some(1), entries: entries.clone(), commit: .Some(last),
+        },
+    ]
+    assert messages == expected
+    assert node.raft_log.next_unstable_entries()? == entries
+}
+
+test "M6 paper leader commits replicated entries and advertises the commit" {
+    let storage = storage_with_peers([1, 2, 3])?
+    let node = Raft.new(test_config(1, storage))?
+    node.become_candidate()?
+    node.become_leader()?
+    commit_noop_entry(mut node)?
+    let last = node.raft_log.last_index()?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [paper_entry(0, 0, "some data")],
+    }))?
+    let messages = read_test_messages(mut node)?
+    for message in messages {
+        let _ = node.step(.Some(accept_and_reply(message)))?
+    }
+    assert node.raft_log.committed == last + 1
+    let committed = node.raft_log.next_committed_entries(true)?
+    assert committed == [raft.raftpb.Entry {
+        index: .Some(last + 1), term: .Some(1), data: .Some(std.bytes.of_str("some data")),
+    }]
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 2
+    for i in 0..messages.len() {
+        assert messages[i].to_id == .Some(i + 2)
+        assert messages[i].message_type is .Some(.MsgApp)
+        assert messages[i].commit == .Some(last + 1)
+    }
+}
+
+priv struct AcknowledgeCase {
+    size: u64
+    acceptors: Vec<u64>
+    committed: bool
+}
+
+test "M6 paper leader acknowledges commit only after a majority accepts" {
+    let cases = [
+        AcknowledgeCase { size: 1, acceptors: [], committed: true },
+        AcknowledgeCase { size: 3, acceptors: [], committed: false },
+        AcknowledgeCase { size: 3, acceptors: [2], committed: true },
+        AcknowledgeCase { size: 3, acceptors: [2, 3], committed: true },
+        AcknowledgeCase { size: 5, acceptors: [], committed: false },
+        AcknowledgeCase { size: 5, acceptors: [2], committed: false },
+        AcknowledgeCase { size: 5, acceptors: [2, 3], committed: true },
+        AcknowledgeCase { size: 5, acceptors: [2, 3, 4], committed: true },
+        AcknowledgeCase { size: 5, acceptors: [2, 3, 4, 5], committed: true },
+    ]
+    for case in cases {
+        let storage = storage_with_peers(ids_by_size(case.size))?
+        let node = Raft.new(test_config(1, storage))?
+        node.become_candidate()?
+        node.become_leader()?
+        commit_noop_entry(mut node)?
+        let last = node.raft_log.last_index()?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [paper_entry(0, 0, "some data")],
+        }))?
+        advance_test_messages(mut node)?
+        let messages = node.msgs.clone()
+        for message in messages {
+            if case.acceptors.contains(message.to_id ?? NONE) {
+                let _ = node.step(.Some(accept_and_reply(message)))?
+            }
+        }
+        assert (node.raft_log.committed > last) == case.committed
+    }
+}
+
+test "M6 paper leader commit includes all preceding entries" {
+    let cases: Vec<Vec<raft.raftpb.Entry>> = [
+        [],
+        test_entries(1, [2]),
+        test_entries(1, [1, 2]),
+        test_entries(1, [1]),
+    ]
+    for initial in cases {
+        let storage = storage_with_peers([1, 2, 3])?
+        storage.append(initial)?
+        let node = Raft.new(test_config(1, storage))?
+        node.load_state(raft.raftpb.HardState { term: .Some(2) })?
+        node.become_candidate()?
+        node.become_leader()?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [paper_entry(0, 0, "some data")],
+        }))?
+        let messages = read_test_messages(mut node)?
+        for message in messages {
+            let _ = node.step(.Some(accept_and_reply(message)))?
+        }
+        let last = initial.len()
+        let suffix: Vec<raft.raftpb.Entry> = [
+            raft.raftpb.Entry { term: .Some(3), index: .Some(last + 1) },
+            raft.raftpb.Entry { term: .Some(3), index: .Some(last + 2), data: .Some(std.bytes.of_str("some data")) },
+        ]
+        let expected = concat_entries(initial, suffix)
+        assert node.raft_log.next_committed_entries(true)? == expected
+    }
+}
+
+test "M6 paper follower commits entries in log order" {
+    let cases: Vec<(Vec<raft.raftpb.Entry>, u64)> = [
+        ([paper_entry(1, 1, "some data")], 1),
+        ([paper_entry(1, 1, "some data"), paper_entry(2, 1, "some data2")], 2),
+        ([paper_entry(1, 1, "some data2"), paper_entry(2, 1, "some data")], 2),
+        ([paper_entry(1, 1, "some data"), paper_entry(2, 1, "some data2")], 1),
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        node.become_follower(1, 2)?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgApp), term: .Some(1),
+            entries: case.0.clone(), commit: .Some(case.1),
+        }))?
+        assert node.raft_log.committed == case.1
+        let expected = case.0.slice(0, case.1)
+        assert node.raft_log.next_committed_entries(true)? == expected
+    }
+}
+
+@derive(Copy)
+priv struct FollowerCheckCase {
+    term: u64
+    index: u64
+    expected_index: u64
+    reject: bool
+    reject_hint: u64
+    log_term: u64
+}
+
+test "M6 paper follower checks the previous index and term before appending" {
+    let cases = [
+        FollowerCheckCase { term: 0, index: 0, expected_index: 1, reject: false, reject_hint: 0, log_term: 0 },
+        FollowerCheckCase { term: 1, index: 1, expected_index: 1, reject: false, reject_hint: 0, log_term: 0 },
+        FollowerCheckCase { term: 2, index: 2, expected_index: 2, reject: false, reject_hint: 0, log_term: 0 },
+        FollowerCheckCase { term: 1, index: 2, expected_index: 2, reject: true, reject_hint: 1, log_term: 1 },
+        FollowerCheckCase { term: 3, index: 3, expected_index: 3, reject: true, reject_hint: 2, log_term: 2 },
+    ]
+    for case in cases {
+        let storage = storage_with_peers([1, 2, 3])?
+        storage.append(test_entries(1, [1, 2]))?
+        let node = Raft.new(test_config(1, storage))?
+        node.load_state(raft.raftpb.HardState { commit: .Some(1) })?
+        node.become_follower(2, 2)?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgApp), term: .Some(2),
+            log_term: .Some(case.term), index: .Some(case.index),
+        }))?
+        let messages = read_test_messages(mut node)?
+        let expected = raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(2), term: .Some(2), message_type: .Some(.MsgAppResp),
+            index: .Some(case.expected_index),
+            reject: if case.reject { .Some(true) } else { .None },
+            reject_hint: if case.reject { .Some(case.reject_hint) } else { .None },
+            log_term: if case.reject { .Some(case.log_term) } else { .None },
+        }
+        assert messages == [expected]
+    }
+}
+
+priv struct FollowerAppendCase {
+    index: u64
+    term: u64
+    entries: Vec<raft.raftpb.Entry>
+    expected: Vec<raft.raftpb.Entry>
+    unstable: Vec<raft.raftpb.Entry>
+}
+
+test "M6 paper follower truncates conflicts and appends only new entries" {
+    let cases = [
+        FollowerAppendCase {
+            index: 2, term: 2,
+            entries: test_entries(3, [3]),
+            expected: test_entries(1, [1, 2, 3]),
+            unstable: test_entries(3, [3]),
+        },
+        FollowerAppendCase {
+            index: 1, term: 1,
+            entries: test_entries(2, [3, 4]),
+            expected: test_entries(1, [1, 3, 4]),
+            unstable: test_entries(2, [3, 4]),
+        },
+        FollowerAppendCase {
+            index: 0, term: 0,
+            entries: test_entries(1, [1]),
+            expected: test_entries(1, [1, 2]),
+            unstable: [],
+        },
+        FollowerAppendCase {
+            index: 0, term: 0,
+            entries: test_entries(1, [3]),
+            expected: test_entries(1, [3]),
+            unstable: test_entries(1, [3]),
+        },
+    ]
+    for case in cases {
+        let storage = storage_with_peers([1, 2, 3])?
+        storage.append(test_entries(1, [1, 2]))?
+        let node = Raft.new(test_config(1, storage))?
+        node.become_follower(2, 2)?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgApp), term: .Some(2),
+            log_term: .Some(case.term), index: .Some(case.index), entries: case.entries.clone(),
+        }))?
+        assert node.raft_log.all_entries()? == case.expected
+        assert node.raft_log.next_unstable_entries()? == case.unstable
+    }
+}
+
+test "M6 paper vote requests contain the candidate last log index and term" {
+    let cases: Vec<(Vec<raft.raftpb.Entry>, u64)> = [
+        (test_entries(1, [1]), 2),
+        (test_entries(1, [1, 2]), 3),
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgApp),
+            term: .Some(case.1 - 1), log_term: .Some(0), index: .Some(0), entries: case.0.clone(),
+        }))?
+        let _ = read_test_messages(mut node)?
+        for _ in 1..node.election_timeout * 2 {
+            let _ = node.tick()?
+        }
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 2
+        let last = case.0[case.0.len() - 1].clone()
+        for i in 0..messages.len() {
+            assert messages[i].message_type is .Some(.MsgVote)
+            assert messages[i].to_id == .Some(i + 2)
+            assert messages[i].term == .Some(case.1)
+            assert messages[i].index == last.index
+            assert messages[i].log_term == last.term
+        }
+    }
+}
+
+priv struct VoterCase {
+    entries: Vec<raft.raftpb.Entry>
+    log_term: u64
+    index: u64
+    reject: bool
+}
+
+test "M6 paper voters reject candidates with an older log" {
+    let cases = [
+        VoterCase { entries: test_entries(1, [1]), log_term: 1, index: 1, reject: false },
+        VoterCase { entries: test_entries(1, [1]), log_term: 1, index: 2, reject: false },
+        VoterCase { entries: test_entries(1, [1, 1]), log_term: 1, index: 1, reject: true },
+        VoterCase { entries: test_entries(1, [1]), log_term: 2, index: 1, reject: false },
+        VoterCase { entries: test_entries(1, [1]), log_term: 2, index: 2, reject: false },
+        VoterCase { entries: test_entries(1, [1, 1]), log_term: 2, index: 1, reject: false },
+        VoterCase { entries: test_entries(1, [2]), log_term: 1, index: 1, reject: true },
+        VoterCase { entries: test_entries(1, [2]), log_term: 1, index: 2, reject: true },
+        VoterCase { entries: test_entries(1, [2, 2]), log_term: 1, index: 1, reject: true },
+        VoterCase { entries: test_entries(1, [1, 1]), log_term: 1, index: 1, reject: true },
+    ]
+    for case in cases {
+        let storage = storage_with_peers([1, 2])?
+        storage.append(case.entries)?
+        let node = Raft.new(test_config(1, storage))?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgVote), term: .Some(3),
+            log_term: .Some(case.log_term), index: .Some(case.index),
+        }))?
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgVoteResp)
+        assert (messages[0].reject ?? false) == case.reject
+    }
+}
+
+test "M6 paper leader commits entries from the current term only" {
+    let cases = [(1u64, 0u64), (2, 0), (3, 3)]
+    for case in cases {
+        let storage = storage_with_peers([1, 2])?
+        storage.append(test_entries(1, [1, 2]))?
+        let node = Raft.new(test_config(1, storage))?
+        node.load_state(raft.raftpb.HardState { term: .Some(2) })?
+        node.become_candidate()?
+        node.become_leader()?
+        let _ = read_test_messages(mut node)?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry {}],
+        }))?
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgAppResp),
+            term: .Some(node.term), index: .Some(case.0),
+        }))?
+        advance_test_messages(mut node)?
+        assert node.raft_log.committed == case.1
+    }
+}
+
+priv fn sync_two_nodes(mut leader: Raft<MemoryStorage>, mut follower: Raft<MemoryStorage>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    for _ in 0..100 {
+        advance_test_messages(mut leader)?
+        advance_test_messages(mut follower)?
+        let leader_messages = std.mem.take(mut leader.msgs)
+        for message in leader_messages {
+            if (message.to_id ?? NONE) == follower.id {
+                let _ = follower.step(.Some(message.clone()))?
+            }
+        }
+        advance_test_messages(mut follower)?
+        let follower_messages = std.mem.take(mut follower.msgs)
+        for message in follower_messages {
+            if (message.to_id ?? NONE) == leader.id {
+                let _ = leader.step(.Some(message.clone()))?
+            }
+        }
+        advance_test_messages(mut leader)?
+        if leader.msgs.is_empty() && follower.msgs.is_empty() && leader.msgs_after_append.is_empty() && follower.msgs_after_append.is_empty() {
+            if leader.raft_log.all_entries()? == follower.raft_log.all_entries()? && leader.raft_log.committed == follower.raft_log.committed {
+                return
+            }
+        }
+    }
+    fail RaftError.Message { message: "two-node log synchronization did not converge" }
+}
+
+test "M6 paper leader synchronizes divergent follower logs" {
+    let leader_entries = test_entries(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6])
+    let cases: Vec<Vec<raft.raftpb.Entry>> = [
+        test_entries(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6]),
+        test_entries(0, [0, 1, 1, 1, 4, 4]),
+        test_entries(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6]),
+        test_entries(0, [0, 1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7]),
+        test_entries(0, [0, 1, 1, 1, 4, 4, 4, 4]),
+        test_entries(0, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]),
+    ]
+    for follower_entries in cases {
+        let leader_storage = storage_with_peers([1, 2, 3])?
+        leader_storage.append(leader_entries)?
+        let leader = Raft.new(test_config(1, leader_storage))?
+        let last = leader.raft_log.last_index()?
+        leader.load_state(raft.raftpb.HardState { commit: .Some(last), term: .Some(8) })?
+        let follower_storage = storage_with_peers([1, 2, 3])?
+        follower_storage.append(follower_entries)?
+        let follower = Raft.new(test_config(2, follower_storage))?
+        follower.load_state(raft.raftpb.HardState { term: .Some(7) })?
+        leader.become_candidate()?
+        leader.become_leader()?
+        let _ = leader.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+            entries: [raft.raftpb.Entry {}],
+        }))?
+        sync_two_nodes(mut leader, mut follower)?
+    }
+}

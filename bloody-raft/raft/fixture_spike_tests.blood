@@ -1,0 +1,29 @@
+namespace raft.fixture_spike
+
+test "unchanged upstream majority vote fixture executes" {
+    provide { std.sys.Host } {
+        let text = raft.test_paths.read_repository_text("reference/etcd-raft/quorum/testdata/majority_vote.txt")?
+        let cases = parse_fixture(text)?
+        assert cases.len() == 22
+        for case in cases {
+            assert case.input.len() == 0
+            assert case.expected.len() == 1
+            let actual = execute_vote(case.directive)?
+            assert actual == case.expected[0]
+        }
+    }
+}
+
+test "unchanged upstream confchange fixture preserves input and output" {
+    provide { std.sys.Host } {
+        let text = raft.test_paths.read_repository_text("reference/etcd-raft/confchange/testdata/zero.txt")?
+        let cases = parse_fixture(text)?
+        assert cases.len() == 1
+        assert cases[0].directive == "simple"
+        assert cases[0].input.len() == 1
+        assert cases[0].input[0] == "v1 r0 v0 l0"
+        assert cases[0].expected.len() == 2
+        assert cases[0].expected[0] == "voters=(1)"
+        assert cases[0].expected[1] == "1: StateProbe match=0 next=1"
+    }
+}

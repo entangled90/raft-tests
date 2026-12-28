@@ -1,0 +1,288 @@
+namespace raft
+
+@derive(Copy, Eq)
+pub enum TraceError {
+    InvalidConf { actual: u64 }
+}
+
+impl std.Show for TraceError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .InvalidConf { actual } => out.push("trace conf must contain exactly two voter lists, got $actual")
+        }
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum TraceEventName {
+    InitState
+    BecomeCandidate
+    BecomeFollower
+    BecomeLeader
+    Commit
+    Replicate
+    ChangeConf
+    ApplyConfChange
+    Ready
+    SendAppendEntriesRequest
+    ReceiveAppendEntriesRequest
+    SendAppendEntriesResponse
+    ReceiveAppendEntriesResponse
+    SendRequestVoteRequest
+    ReceiveRequestVoteRequest
+    SendRequestVoteResponse
+    ReceiveRequestVoteResponse
+    SendSnapshot
+    ReceiveSnapshot
+}
+
+@derive(std.Json, Eq)
+pub struct TracingState {
+    pub term: u64 = 0
+    pub vote: str = ""
+    pub commit: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct TracingMessage {
+    @std.Json(rename: "type") pub message_type: str = ""
+    pub term: u64 = 0
+    @std.Json(rename: "from") pub from_id: str = ""
+    @std.Json(rename: "to") pub to_id: str = ""
+    pub entries: u64 = 0
+    @std.Json(rename: "logTerm") pub log_term: u64 = 0
+    pub index: u64 = 0
+    pub commit: u64 = 0
+    pub vote: str = ""
+    pub reject: bool = false
+    @std.Json(rename: "rejectHint") pub reject_hint: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SingleConfChange {
+    @std.Json(rename: "nid") pub node_id: str = ""
+    pub action: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct TracingConfChange {
+    @std.Json(omit_empty: true) pub changes: Vec<SingleConfChange> = []
+    @std.Json(omit_empty: true, rename: "newconf") pub new_conf: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct TracingProperties {
+    @std.Json(omit_empty: true, rename: "cc") pub conf_change: Option<TracingConfChange> = .None
+    @std.Json(omit_empty: true, rename: "match") pub match_index: Option<u64> = .None
+    @std.Json(omit_empty: true, rename: "next") pub next_index: Option<u64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct TracingEvent {
+    pub name: TraceEventName = .InitState
+    @std.Json(rename: "nid") pub node_id: str = ""
+    pub state: TracingState = TracingState {}
+    pub role: str = ""
+    @std.Json(rename: "log") pub log_size: u64 = 0
+    pub conf: Vec<Vec<str>> = []
+    @std.Json(omit_empty: true, rename: "msg") pub message: Option<TracingMessage> = .None
+    @std.Json(omit_empty: true, rename: "cc") pub conf_change: Option<TracingConfChange> = .None
+    @std.Json(omit_empty: true, rename: "prop") pub properties: Option<TracingProperties> = .None
+}
+
+@derive(std.Json)
+priv struct TraceEnvelope {
+    pub tag: str = "trace"
+    pub event: TracingEvent = TracingEvent {}
+}
+
+priv fn properties_empty(properties: TracingProperties) -> bool {
+    properties.conf_change is .None && properties.match_index is .None && properties.next_index is .None
+}
+
+pub fn trace_ndjson(event: TracingEvent) -> str fails { TraceError } {
+    let owned_event = event.clone()
+    if owned_event.conf.len() != 2 {
+        fail TraceError.InvalidConf { actual: owned_event.conf.len() }
+    }
+    if owned_event.properties is .Some(properties) && properties_empty(properties) {
+        owned_event.properties = .None
+    }
+    let out = std.json.encode<TraceEnvelope>(TraceEnvelope { event: owned_event })
+    out.push("\n")
+    out
+}
+
+pub fn trace_events_ndjson(events: Vec<TracingEvent>) -> str needs { TraceLogger } fails { TraceError } {
+    let out = ""
+    for event in events {
+        out.push(TraceLogger.trace_event(event)?)
+    }
+    out
+}
+
+pub service TraceLogger default TraceLogger.NDJSON {
+    fn trace_event(event: TracingEvent) -> str fails { TraceError }
+}
+
+pub layer TraceLogger.NDJSON: TraceLogger {
+    fn trace_event(event: TracingEvent) -> str fails { TraceError } {
+        trace_ndjson(event)?
+    }
+}
+
+pub fn format_conf(ids: Vec<u64>) -> Vec<str> {
+    let sorted_ids = ids.clone()
+    sorted_ids.sort()
+    let out: Vec<str> = []
+    for id in sorted_ids {
+        out.push("$id")
+    }
+    out
+}
+
+pub fn make_tracing_message(message: raft.raftpb.Message) -> TracingMessage {
+    let message_type = message.message_type ?? .MsgHup
+    let entries = message.entries.len()
+    let index = message.index ?? 0
+    let log_term = message.log_term ?? 0
+    let entries = if message_type is .MsgSnap {
+        index = 0
+        log_term = 0
+        match message.snapshot {
+            .None => 0
+            .Some(snapshot) => match snapshot.metadata {
+                .None => 0
+                .Some(metadata) => metadata.index ?? 0
+            }
+        }
+    } else {
+        entries
+    }
+    TracingMessage {
+        message_type: raft.raftpb.message_type_string(message_type),
+        term: message.term ?? 0,
+        from_id: "${message.from_id ?? 0}",
+        to_id: "${message.to_id ?? 0}",
+        entries,
+        log_term,
+        index,
+        commit: message.commit ?? 0,
+        vote: "${message.vote ?? 0}",
+        reject: message.reject ?? false,
+        reject_hint: message.reject_hint ?? 0,
+    }
+}
+
+priv fn trace_conf_ids(config: raft.quorum.MajorityConfig) -> Vec<str> {
+    let ids: Vec<u64> = [id for id in config.voters.items_view()]
+    format_conf(ids)
+}
+
+priv fn trace_record<S: Storage>(mut node: Raft<S>, name: TraceEventName, message: Option<raft.raftpb.Message>, properties: Option<TracingProperties>) -> () fails { LogError } {
+    if !node.trace_enabled {
+        return
+    }
+    let log_size = node.raft_log.last_index()?
+    let traced_message: Option<TracingMessage> = match message {
+        .Some(value) => Option<TracingMessage>.Some(make_tracing_message(value)),
+        .None => Option<TracingMessage>.None,
+    }
+    node.trace_events.push(TracingEvent {
+        name,
+        node_id: "${node.id}",
+        state: TracingState { term: node.term, vote: "${node.vote}", commit: node.raft_log.committed },
+        role: state_type_string(node.state),
+        log_size,
+        conf: [trace_conf_ids(node.trk.config.voters.first), trace_conf_ids(node.trk.config.voters.second)],
+        message: traced_message,
+        properties: properties.clone(),
+    })
+}
+
+priv fn trace_node_event<S: Storage>(mut node: Raft<S>, name: TraceEventName) -> () fails { LogError } {
+    trace_record(mut node, name, .None, .None)?
+}
+
+pub fn Raft.take_trace_events<S: Storage>(mut node: Raft<S>) -> Vec<TracingEvent> {
+    std.mem.take(mut node.trace_events)
+}
+
+priv fn trace_send_message<S: Storage>(mut node: Raft<S>, message: raft.raftpb.Message) -> () fails { LogError } {
+    if !node.trace_enabled {
+        return
+    }
+    let message_type = message.message_type ?? .MsgHup
+    let name = match message_type {
+        .MsgApp => TraceEventName.SendAppendEntriesRequest
+        .MsgHeartbeat => TraceEventName.SendAppendEntriesRequest
+        .MsgSnap => TraceEventName.SendAppendEntriesRequest
+        .MsgAppResp => TraceEventName.SendAppendEntriesResponse
+        .MsgHeartbeatResp => TraceEventName.SendAppendEntriesResponse
+        .MsgVote => TraceEventName.SendRequestVoteRequest
+        .MsgVoteResp => TraceEventName.SendRequestVoteResponse
+        _ => return
+    }
+    let properties = TracingProperties {}
+    if message_type is .MsgApp {
+        if node.trk.progress.get_view(message.from_id ?? NONE) is .Some(progress) {
+            properties.match_index = .Some(progress.r#match)
+            properties.next_index = .Some(progress.next)
+        }
+    }
+    trace_record(mut node, name, .Some(message.clone()), .Some(properties))?
+}
+
+priv fn trace_receive_message<S: Storage>(mut node: Raft<S>, message: raft.raftpb.Message) -> () fails { LogError } {
+    if !node.trace_enabled {
+        return
+    }
+    let message_type = message.message_type ?? .MsgHup
+    let name = match message_type {
+        .MsgApp => TraceEventName.ReceiveAppendEntriesRequest
+        .MsgHeartbeat => TraceEventName.ReceiveAppendEntriesRequest
+        .MsgSnap => TraceEventName.ReceiveAppendEntriesRequest
+        .MsgAppResp => TraceEventName.ReceiveAppendEntriesResponse
+        .MsgHeartbeatResp => TraceEventName.ReceiveAppendEntriesResponse
+        .MsgVote => TraceEventName.ReceiveRequestVoteRequest
+        .MsgVoteResp => TraceEventName.ReceiveRequestVoteResponse
+        _ => return
+    }
+    trace_record(mut node, name, .Some(message.clone()), .None)?
+}
+
+pub fn make_tracing_conf_change(change: raft.raftpb.ConfChangeV2) -> Option<TracingConfChange> {
+    let changes: Vec<SingleConfChange> = []
+    for single in change.changes {
+        let action = match single.change_type ?? .ConfChangeAddNode {
+            .ConfChangeAddNode => "AddNewServer"
+            .ConfChangeRemoveNode => "RemoveServer"
+            .ConfChangeAddLearnerNode => "AddLearner"
+            _ => continue
+        }
+        changes.push(SingleConfChange { node_id: "${single.node_id ?? 0}", action })
+    }
+    if changes.is_empty() {
+        return .None
+    }
+    .Some(TracingConfChange { changes })
+}
+
+priv fn trace_change_conf<S: Storage>(mut node: Raft<S>, change: raft.raftpb.ConfChangeV2) -> () fails { LogError } {
+    if !node.trace_enabled {
+        return
+    }
+    if make_tracing_conf_change(change) is .Some(conf_change) {
+        let properties = TracingProperties { conf_change: .Some(conf_change) }
+        trace_record(mut node, .ChangeConf, .None, .Some(properties))?
+    }
+}
+
+priv fn trace_apply_conf<S: Storage>(mut node: Raft<S>, config: raft.tracker.Config) -> () fails { LogError } {
+    if !node.trace_enabled {
+        return
+    }
+    let conf_change = TracingConfChange { new_conf: trace_conf_ids(config.voters.first) }
+    let properties = TracingProperties { conf_change: .Some(conf_change) }
+    trace_record(mut node, .ApplyConfChange, .None, .Some(properties))?
+}

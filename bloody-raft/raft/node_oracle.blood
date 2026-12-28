@@ -1,0 +1,269 @@
+namespace raft.node_oracle
+
+// End-to-end driver for the asynchronous Node API (raft/node.blood) — the
+// production wiring root for the Node port. Go applications call these entry
+// points from their own main; Blood binary packages flag public functions as
+// unwired_export unless a main reaches them, so this oracle drives real
+// single-node sessions through every public Node function and prints a
+// canonical transcript (plans/node-api.md).
+//
+// Run: blood run raft.node_oracle.main session|start|api
+
+// Storage seeded with a conf state — the restart_node membership source
+// (mirrors m7_oracle's config_with_peers).
+priv fn config_with_peers(move peers: Vec<u64>) -> raft.Config<raft.MemoryStorage> fails { raft.LogError } {
+    let storage = raft.MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            conf_state: .Some(raft.raftpb.ConfState { voters: peers, auto_leave: .Some(false) }),
+        }),
+    })?
+    raft.Config {
+        id: 1,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(storage),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+}
+
+// Empty storage — start_node bootstraps the initial membership itself.
+priv fn config_fresh() -> raft.Config<raft.MemoryStorage> {
+    raft.Config {
+        id: 1,
+        election_tick: 10,
+        heartbeat_tick: 1,
+        storage: .Some(raft.MemoryStorage.new()),
+        max_size_per_msg: std.u64.MAX,
+        max_inflight_msgs: 256,
+        random_seed: 5489,
+    }
+}
+
+priv fn ready_line(label: str, ready: raft.Ready) -> str {
+    let canonical = raft.ready_canonical(ready)
+    "ready label=$label $canonical\n"
+}
+
+// Polls for a Ready within timeout_ns, mapping every failure (timeout or node
+// stop) to .None — the oracle's bounded wait (Go tests select on time.After).
+priv fn poll_ready(node: raft.Node<raft.MemoryStorage>, timeout_ns: u64) -> Option<raft.Ready> needs { std.tasks.Tasks } {
+    let result: std.Result<raft.Ready, raft.NodeError> = try {
+        node.ready_timeout(timeout_ns)?
+    }
+    match move result {
+        .Ok(ready) => .Some(ready),
+        .Err(_) => .None,
+    }
+}
+
+// Persists a Ready's HardState and entries through the Node persist command
+// and advances — the application side of Go's Ready loop.
+priv fn persist_and_advance(node: raft.Node<raft.MemoryStorage>, ready: raft.Ready) -> () needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError } {
+    node.persist(ready.hard_state.clone(), ready.entries.clone(), .None, ready.must_sync)?
+    node.advance()
+}
+
+// Campaigns and drives Ready cycles until the node reports itself leader
+// (bounded attempts, like the node_tests harness).
+priv fn drive_to_leader(node: raft.Node<raft.MemoryStorage>) -> () needs { std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError } {
+    node.campaign(.None)?
+    let attempts: u64 = 0
+    while attempts < 16 {
+        let ready = node.ready_timeout(1_000_000_000)?
+        let leader = if ready.soft_state is .Some(state) { state.lead == 1 } else { false }
+        persist_and_advance(node, ready)?
+        if leader {
+            return
+        }
+        attempts += 1
+    }
+    fail raft.RaftError.Message { message: "node did not become leader" }
+}
+
+priv fn opt_u64(value: Option<u64>) -> u64 {
+    match value {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn status_line(label: str, status: raft.Status) -> str {
+    "status label=$label id=${status.basic.id} lead=${status.basic.soft_state.lead} state=${raft.state_type_number(status.basic.soft_state.raft_state)} term=${opt_u64(status.basic.hard_state.term)} applied=${status.basic.applied}\n"
+}
+
+// Scenario "session": restart_node, run, campaign, propose, ready_timeout,
+// persist, advance, status, debug_info, tick, stop, close.
+priv fn session_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-node-v1\nscenario=session\nseed=5489\n"
+    let node = raft.restart_node(config_with_peers([1])?)?
+    scope {
+        let task = fork {
+            node.run()
+        }
+        defer {
+            node.stop()
+            task.join_ok()
+            raft.Node.close(move node)
+        }
+        drive_to_leader(node)?
+        out.push(status_line("leader", node.status()))
+
+        node.propose(std.bytes.of_str("foo"), .None)?
+        let committed: u64 = 0
+        let rounds: u64 = 0
+        while rounds < 8 {
+            let got = poll_ready(node, 500_000_000)
+            match move got {
+                .None => break,
+                .Some(ready) => {
+                    out.push(ready_line("propose-$rounds", ready))
+                    for entry in ready.committed_entries {
+                        let _ = entry
+                        committed += 1
+                    }
+                    persist_and_advance(node, ready)?
+                }
+            }
+            rounds += 1
+        }
+        out.push("committed=$committed\n")
+
+        node.tick()
+        node.tick()
+        node.tick()
+        let info = node.debug_info()
+        out.push("debug election=${info.election_elapsed} heartbeat=${info.heartbeat_elapsed} lead=${info.lead} term=${info.term} state=${raft.state_type_number(info.state)} applied=${info.applied}\n")
+        out.push(status_line("final", node.status()))
+    }
+    out
+}
+
+// Scenario "start": start_node (RawNode.bootstrap), the bootstrap Ready
+// sequence, propose_conf_change, apply_conf_change, stop, close.
+priv fn start_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-node-v1\nscenario=start\nseed=5489\n"
+    let node = raft.start_node(config_fresh(), [raft.Peer { id: 1 }])?
+    scope {
+        let task = fork {
+            node.run()
+        }
+        defer {
+            node.stop()
+            task.join_ok()
+            raft.Node.close(move node)
+        }
+        // The first Ready carries the bootstrap conf-change entries and the
+        // initial HardState (Go TestNodeStart's expected sequence).
+        let first = node.ready_timeout(1_000_000_000)?
+        out.push(ready_line("bootstrap", first))
+        persist_and_advance(node, first)?
+        drive_to_leader(node)?
+
+        // Propose adding a learner through the Node API, then apply the change
+        // when its entry commits (Go's application ApplyConfChange call).
+        let change = raft.raftpb.ConfChange { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(2) }
+        node.propose_conf_change(.V1(change.clone()), .None)?
+        let applied: bool = false
+        let rounds: u64 = 0
+        while rounds < 8 && !applied {
+            let got = poll_ready(node, 500_000_000)
+            match move got {
+                .None => break,
+                .Some(ready) => {
+                    out.push(ready_line("conf-$rounds", ready))
+                    for entry in ready.committed_entries {
+                        if (entry.entry_type ?? .EntryNormal) is .EntryConfChange {
+                            let state = node.apply_conf_change(.V1(change.clone()))
+                            match move state {
+                                .Some(cs) => out.push("conf-applied voters=${cs.voters.len()} learners=${cs.learners.len()}\n"),
+                                .None => out.push("conf-applied stopped\n"),
+                            }
+                            applied = true
+                        }
+                    }
+                    persist_and_advance(node, ready)?
+                }
+            }
+            rounds += 1
+        }
+        out.push("conf-applied=$applied\n")
+        out.push(status_line("final", node.status()))
+    }
+    out
+}
+
+// Scenario "api": step (public filter), read_index, ready, report_unreachable,
+// report_snapshot, transfer_leadership, forget_leader, status, debug_info.
+priv fn api_scenario() -> str needs { raft.StorageSync, std.tasks.Tasks } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let out = "schema=bloody-raft-node-v1\nscenario=api\nseed=5489\n"
+    let node = raft.restart_node(config_with_peers([1])?)?
+    scope {
+        let task = fork {
+            node.run()
+        }
+        defer {
+            node.stop()
+            task.join_ok()
+            raft.Node.close(move node)
+        }
+        drive_to_leader(node)?
+
+        // Public Step with Go's local-message filter: a local message from a
+        // non-local target is ignored and returns immediately.
+        node.step(raft.raftpb.Message { message_type: .Some(.MsgBeat), from_id: .Some(2) }, .None)?
+        out.push("step-local-ignored=true\n")
+
+        // ReadIndex through the Node API; the single-node leader answers
+        // immediately and the read state arrives in the next Ready.
+        node.read_index(std.bytes.of_str("read-ctx"), .None)?
+        let ready = node.ready()?
+        out.push("read-states=${ready.read_states.len()}\n")
+        out.push(ready_line("read", ready))
+        persist_and_advance(node, ready)?
+
+        // Reporting calls addressing an unknown peer: MsgUnreachable is
+        // filtered as a response from an unknown peer, MsgSnapStatus and
+        // MsgTransferLeader no-op in raft.step (no progress entry).
+        node.report_unreachable(2)
+        node.report_snapshot(2, .SnapshotFailure)
+        node.transfer_leadership(1, 2, .None)
+        out.push("reports-sent=true\n")
+
+        // ForgetLeader round-trips through the run loop; on a leader it is a
+        // no-op in Go too (raft.go stepLeader: "noop on leader") — it only
+        // drops a known leader on followers, so the lead stays.
+        node.forget_leader(.None)?
+        out.push(status_line("forget-leader-noop", node.status()))
+        let info = node.debug_info()
+        out.push("debug lead=${info.lead} term=${info.term}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { raft.NodeError, raft.LogError, raft.RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    provide { raft.StorageSync.Memory, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let output = if args.len() == 1 && args[0] == "session" {
+            session_scenario()?
+        } else if args.len() == 1 && args[0] == "start" {
+            start_scenario()?
+        } else if args.len() == 1 && args[0] == "api" {
+            api_scenario()?
+        } else {
+            std.sys.Stdio.eprintln("usage: blood-node-oracle session|start|api")
+            return 2u8
+        }
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(output))?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-node-oracle: I/O failure")
+                1u8
+            }
+        }
+    }
+}

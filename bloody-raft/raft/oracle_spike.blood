@@ -1,0 +1,160 @@
+namespace raft.oracle_spike
+
+@derive(Copy, Eq)
+pub struct OracleEntry {
+    pub term: u64
+    pub index: u64
+    pub payload: u64
+}
+
+@derive(Copy, Eq)
+pub enum OracleEffectKind {
+    Append
+    Commit
+}
+
+@derive(Copy, Eq)
+pub struct OracleEffect {
+    pub kind: OracleEffectKind
+    pub index: u64
+    pub term: u64
+    pub payload: u64
+}
+
+pub struct OracleState {
+    pub scenario: str
+    pub seed: u64
+    pub term: u64
+    pub commit: u64
+    pub entries: Vec<OracleEntry>
+    pub effects: Vec<OracleEffect>
+}
+
+@derive(Copy)
+pub enum OracleError {
+    UnsupportedSchema
+    InvalidScenario
+    InvalidOperation
+    InvalidIndex
+    InvalidCommit
+}
+
+priv fn value_after(line: str, prefix: str) -> str fails { OracleError } {
+    if !line.starts_with(prefix) {
+        fail .InvalidScenario
+    }
+    line[prefix.len()..].clone()
+}
+
+priv fn parse_number(token: str, prefix: str) -> u64 fails { OracleError } {
+    let raw = value_after(token, prefix)?
+    std.num.parse_u64(raw) ?? fail .InvalidScenario
+}
+
+priv fn apply_append(mut state: OracleState, parts: Vec<str>) fails { OracleError } {
+    if parts.len() != 4 {
+        fail .InvalidOperation
+    }
+    let term = parse_number(parts[1], "term=")?
+    let index = parse_number(parts[2], "index=")?
+    let payload = parse_number(parts[3], "payload=")?
+    if index != state.entries.len() + 1 || term < state.term {
+        fail .InvalidIndex
+    }
+    if term > state.term {
+        state.term = term
+    }
+    state.entries.push(OracleEntry { term, index, payload })
+    state.effects.push(OracleEffect { kind: .Append, index, term, payload })
+}
+
+priv fn apply_commit(mut state: OracleState, parts: Vec<str>) fails { OracleError } {
+    if parts.len() != 2 {
+        fail .InvalidOperation
+    }
+    let index = parse_number(parts[1], "index=")?
+    if index < state.commit || index > state.entries.len() {
+        fail .InvalidCommit
+    }
+    state.commit = index
+    state.effects.push(OracleEffect { kind: .Commit, index, term: 0, payload: 0 })
+}
+
+priv fn effect_kind(kind: OracleEffectKind) -> str {
+    match kind {
+        .Append => "append"
+        .Commit => "commit"
+    }
+}
+
+pub fn run_scenario(text: str) -> str fails { OracleError } {
+    let lines = text.lines()
+    if lines.len() < 3 || lines[0] != "schema=bloody-raft-oracle-v1" {
+        fail .UnsupportedSchema
+    }
+    let scenario = value_after(lines[1], "scenario=")?
+    let seed = parse_number(lines[2], "seed=")?
+    let state = OracleState { scenario, seed, term: 0, commit: 0, entries: [], effects: [] }
+    let i: u64 = 3
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 {
+            let parts = line.split(" ")
+            if parts.len() == 0 {
+                fail .InvalidOperation
+            }
+            if parts[0] == "append" {
+                apply_append(mut state, parts)?
+            } else if parts[0] == "commit" {
+                apply_commit(mut state, parts)?
+            } else {
+                fail .InvalidOperation
+            }
+        }
+        i += 1
+    }
+    let out = "schema=bloody-raft-oracle-v1\n"
+    out.push("scenario=${state.scenario}\n")
+    out.push("seed=${state.seed}\n")
+    out.push("state.term=${state.term}\n")
+    out.push("state.commit=${state.commit}\n")
+    out.push("state.entries=${state.entries.len()}\n")
+    for i in 0..state.entries.len() {
+        let e = state.entries[i]
+        out.push("entry index=${e.index} term=${e.term} payload=${e.payload}\n")
+    }
+    out.push("effects=${state.effects.len()}\n")
+    for i in 0..state.effects.len() {
+        let e = state.effects[i]
+        let kind = effect_kind(e.kind)
+        out.push("effect ordinal=${i + 1} kind=$kind index=${e.index} term=${e.term} payload=${e.payload}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood-oracle SCENARIO")
+        return 2u8
+    }
+    try {
+        let text = std.sys.Fs.read_text(args[0].clone())?
+        let output = run_scenario(text)?
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-oracle: I/O failure")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-oracle: malformed input")
+            1u8
+        }
+        OracleError.UnsupportedSchema | OracleError.InvalidScenario | OracleError.InvalidOperation | OracleError.InvalidIndex | OracleError.InvalidCommit => {
+            std.sys.Stdio.eprintln("blood-oracle: invalid scenario")
+            1u8
+        }
+    }
+}

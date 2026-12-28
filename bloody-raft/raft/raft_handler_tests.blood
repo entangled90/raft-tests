@@ -1,0 +1,190 @@
+namespace raft
+
+priv struct HandleAppCase {
+    message: raft.raftpb.Message
+    expected_index: u64
+    expected_commit: u64
+    expected_reject: bool
+}
+
+test "M6 core handle msg app matches every upstream case" {
+    let cases: Vec<HandleAppCase> = [
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(3), index: .Some(2), commit: .Some(3) },
+            expected_index: 2, expected_commit: 0, expected_reject: true,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(3), index: .Some(3), commit: .Some(3) },
+            expected_index: 2, expected_commit: 0, expected_reject: true,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(1), index: .Some(1), commit: .Some(1) },
+            expected_index: 2, expected_commit: 1, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message {
+                message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(0), index: .Some(0), commit: .Some(1),
+                entries: [raft.raftpb.Entry { index: .Some(1), term: .Some(2) }],
+            },
+            expected_index: 1, expected_commit: 1, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message {
+                message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(2), index: .Some(2), commit: .Some(3),
+                entries: [raft.raftpb.Entry { index: .Some(3), term: .Some(2) }, raft.raftpb.Entry { index: .Some(4), term: .Some(2) }],
+            },
+            expected_index: 4, expected_commit: 3, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message {
+                message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(2), index: .Some(2), commit: .Some(4),
+                entries: [raft.raftpb.Entry { index: .Some(3), term: .Some(2) }],
+            },
+            expected_index: 3, expected_commit: 3, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message {
+                message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(1), index: .Some(1), commit: .Some(4),
+                entries: [raft.raftpb.Entry { index: .Some(2), term: .Some(2) }],
+            },
+            expected_index: 2, expected_commit: 2, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(1), log_term: .Some(1), index: .Some(1), commit: .Some(3) },
+            expected_index: 2, expected_commit: 1, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message {
+                message_type: .Some(.MsgApp), term: .Some(1), log_term: .Some(1), index: .Some(1), commit: .Some(3),
+                entries: [raft.raftpb.Entry { index: .Some(2), term: .Some(2) }],
+            },
+            expected_index: 2, expected_commit: 2, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(2), index: .Some(2), commit: .Some(3) },
+            expected_index: 2, expected_commit: 2, expected_reject: false,
+        },
+        HandleAppCase {
+            message: raft.raftpb.Message { message_type: .Some(.MsgApp), term: .Some(2), log_term: .Some(2), index: .Some(2), commit: .Some(4) },
+            expected_index: 2, expected_commit: 2, expected_reject: false,
+        },
+    ]
+    for case in cases {
+        let storage = storage_with_peers([1])?
+        storage.append(test_entries(1, [1, 2]))?
+        let node = Raft.new(test_config(1, storage))?
+        node.become_follower(2, NONE)?
+        node.handle_append_entries(case.message.clone())?
+        assert node.raft_log.last_index()? == case.expected_index
+        assert node.raft_log.committed == case.expected_commit
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        assert (messages[0].reject ?? false) == case.expected_reject
+    }
+}
+
+test "M6 core handle heartbeat never decreases commit" {
+    let cases: Vec<(u64, u64)> = [(3, 3), (1, 2)]
+    for case in cases {
+        let storage = storage_with_peers([1, 2])?
+        storage.append(test_entries(1, [1, 2, 3]))?
+        let node = Raft.new(test_config(1, storage))?
+        node.become_follower(2, 2)?
+        node.raft_log.commit_to(2)?
+        node.handle_heartbeat(raft.raftpb.Message {
+            from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgHeartbeat),
+            term: .Some(2), commit: .Some(case.0),
+        })?
+        assert node.raft_log.committed == case.1
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgHeartbeatResp)
+    }
+}
+
+test "M6 core handle heartbeat response resends appends until acknowledged" {
+    let storage = storage_with_peers([1, 2])?
+    storage.append(test_entries(1, [1, 2, 3]))?
+    let node = Raft.new(test_config(1, storage))?
+    node.become_candidate()?
+    node.become_leader()?
+    let last = node.raft_log.last_index()?
+    node.raft_log.commit_to(last)?
+
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgHeartbeatResp),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgApp)
+
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgHeartbeatResp),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgApp)
+    let acknowledged = (messages[0].index ?? 0) + messages[0].entries.len()
+
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgAppResp), index: .Some(acknowledged),
+    }))?
+    let _ = read_test_messages(mut node)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgHeartbeatResp),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.is_empty()
+}
+
+test "M6 core confirmed read requests are released" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let last = node.raft_log.last_index()?
+    node.raft_log.commit_to(last)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgReadIndex),
+        entries: [raft.raftpb.Entry { data: .Some(std.bytes.of_str("ctx")) }],
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgHeartbeat)
+    assert node.read_only.unconfirmed_reads.len() == 1
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgHeartbeatResp),
+        context: messages[0].context.clone(),
+    }))?
+    assert node.read_only.unconfirmed_reads.is_empty()
+}
+
+test "M6 core append response resets probe wait" {
+    let node = new_test_raft(1, [1, 2, 3])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = next_test_entries(mut node)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgAppResp), index: .Some(1),
+    }))?
+    assert node.raft_log.committed == 1
+    let _ = read_test_messages(mut node)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), message_type: .Some(.MsgProp), entries: [raft.raftpb.Entry {}],
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgApp)
+    assert messages[0].to_id == .Some(2)
+    assert messages[0].entries.len() == 1
+    assert messages[0].entries[0].index == .Some(2)
+
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(3), message_type: .Some(.MsgAppResp), index: .Some(1),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgApp)
+    assert messages[0].to_id == .Some(3)
+    assert messages[0].entries.len() == 1
+    assert messages[0].entries[0].index == .Some(2)
+}

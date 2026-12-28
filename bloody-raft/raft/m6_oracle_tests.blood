@@ -1,0 +1,133 @@
+namespace raft.m6_oracle
+
+test "M6 single-node oracle replay locks election and self-ack commit" {
+    let output = run_scenario("single")?
+    assert output == run_scenario("single")?
+    assert output.starts_with("schema=bloody-raft-m6-v1\nscenario=single\nseed=5489\n")
+    assert output.contains("op=2 operation=campaign\n")
+    assert output.contains("op=3 operation=self_vote\n")
+    assert output.contains("op=4 operation=self_append_ack\n")
+    assert output.contains("term=1 vote=1 state=2 lead=1")
+    assert output.contains("committed=1 applied=0 applying=0")
+}
+
+test "M6 pre-vote oracle replay locks both phases" {
+    let output = run_scenario("prevote")?
+    assert output == run_scenario("prevote")?
+    assert output.contains("op=2 operation=pre_campaign\n")
+    assert output.contains("state=3 lead=0")
+    assert output.contains("op=3 operation=self_pre_vote\n")
+    assert output.contains("op=4 operation=self_vote\n")
+    assert output.contains("state=2 lead=1")
+}
+
+test "M6 cluster oracle replay covers quorum heartbeat and follower append" {
+    let output = run_scenario("cluster")?
+    assert output == run_scenario("cluster")?
+    assert output.contains("op=4 operation=quorum_vote\n")
+    assert output.contains("op=5 operation=heartbeat_tick\n")
+    assert output.contains("op=6 operation=heartbeat_response\n")
+    assert output.contains("op=7 operation=new_follower\n")
+    assert output.contains("op=8 operation=follower_append\n")
+    assert output.contains("state=2 lead=1")
+}
+
+test "M6 error oracle replay matches proposal drop and nil message errors" {
+    let output = run_scenario("errors")?
+    assert output == run_scenario("errors")?
+    assert output.contains("op=3 operation=proposal_dropped\nerror=raft proposal dropped\n")
+    assert output.contains("op=5 operation=follower_proposal_dropped\nerror=raft proposal dropped\n")
+    assert output.contains("op=6 operation=nil_message\nerror=nil message\n")
+}
+
+test "M6 multi-node oracle replay covers actual election replication and commit messages" {
+    let output = run_scenario("multi")?
+    assert output == run_scenario("multi")?
+    assert output.contains("op=7 operation=leader\n")
+    assert output.contains("op=10 operation=leader_commit\n")
+    assert output.contains("op=12 operation=leader_three_ack\n")
+    assert output.contains("op=13 operation=follower_three_commit\n")
+    assert output.contains("op=17 operation=proposal_commit\n")
+    assert output.contains("op=20 operation=leader_three_proposal_ack\n")
+    assert output.contains("committed=2 applied=0")
+}
+
+test "M6 flow oracle replay covers full windows stale acks and heartbeat probes" {
+    let output = run_scenario("flow")?
+    assert output == run_scenario("flow")?
+    assert output.contains("op=6 operation=flow_full\n")
+    assert output.contains("op=7 operation=flow_move\n")
+    assert output.contains("op=8 operation=flow_stale\n")
+    assert output.contains("op=9 operation=heartbeat_probe\n")
+    assert output.contains("uncommitted_size=32")
+}
+
+test "M6 transfer oracle replay covers timeout removal learners and catchup" {
+    let output = run_scenario("transfer")?
+    assert output == run_scenario("transfer")?
+    assert output.contains("op=4 operation=transfer_start\n")
+    assert output.contains("op=5 operation=transfer_duplicate\n")
+    assert output.contains("op=6 operation=transfer_timeout\n")
+    assert output.contains("op=8 operation=transfer_removed\n")
+    assert output.contains("op=10 operation=learner_transfer\n")
+    assert output.contains("op=14 operation=slow_complete\n")
+}
+
+test "M6 membership oracle replay covers validation application and auto leave" {
+    let output = run_scenario("membership")?
+    assert output == run_scenario("membership")?
+    assert output.contains("op=3 operation=conf_proposal\n")
+    assert output.contains("op=4 operation=pending_conf_change\n")
+    assert output.contains("op=5 operation=applied_conf_change\n")
+    assert output.contains("op=10 operation=joint_applied\n")
+    assert output.contains("op=11 operation=auto_leave\n")
+    assert output.contains("op=12 operation=auto_leave_applied\n")
+}
+
+test "M6 snapshot oracle replay covers restore apply reports and abort" {
+    let output = run_scenario("snapshot")?
+    assert output == run_scenario("snapshot")?
+    assert output.contains("op=2 operation=restore_snapshot\n")
+    assert output.contains("op=3 operation=applied_snapshot\n")
+    assert output.contains("op=4 operation=stale_snapshot\n")
+    assert output.contains("op=9 operation=snapshot_success\n")
+    assert output.contains("op=10 operation=snapshot_failure\n")
+    assert output.contains("op=11 operation=snapshot_abort\n")
+    assert output.contains("committed=5 applied=5")
+}
+
+test "M6 read oracle replay covers pending and quorum confirmed reads" {
+    let output = run_scenario("read")?
+    assert output == run_scenario("read")?
+    assert output.contains("op=5 operation=pending_read\n")
+    assert output.contains("op=7 operation=quorum_commit_release\n")
+    assert output.contains("op=8 operation=local_read_confirmed\n")
+    assert output.contains("op=10 operation=remote_read_confirmed\n")
+    assert output.contains("read_states=[1:70656e64696e67]")
+    assert output.contains("confirmed=2")
+}
+
+test "M6 term oracle replay covers future stale and leased votes" {
+    let output = run_scenario("terms")?
+    assert output == run_scenario("terms")?
+    assert output.contains("op=2 operation=future_pre_vote\n")
+    assert output.contains("op=3 operation=higher_vote\n")
+    assert output.contains("op=4 operation=stale_pre_vote\n")
+    assert output.contains("op=6 operation=lease_ignores_vote\n")
+    assert output.contains("op=7 operation=transfer_context_force\n")
+}
+
+test "M6 random oracle replay locks the Go-verified timeout stream" {
+    let output = run_scenario("random")?
+    assert output == run_scenario("random")?
+    assert output.contains("op=1 operation=new\n")
+    assert output.contains("op=33 operation=reset_timeout\n")
+    assert output.contains("randomized_election_timeout=15")
+    assert output.contains("randomized_election_timeout=19")
+    assert output.contains("randomized_election_timeout=11")
+    assert output.contains("randomized_election_timeout=16")
+    assert output.contains("randomized_election_timeout=17")
+    assert output.contains("randomized_election_timeout=14")
+    assert output.contains("op=33 operation=reset_timeout\nid=1 term=0 vote=0 state=0 lead=0")
+    assert output.contains("randomized_election_timeout=13")
+}

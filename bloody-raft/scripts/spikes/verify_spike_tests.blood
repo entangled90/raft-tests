@@ -1,0 +1,109 @@
+namespace spikes.verify
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct CounterState {
+    pub value: u64
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum CounterAct {
+    Increment
+    Reset
+}
+
+@derive(Copy)
+pub struct CounterModel {}
+
+@derive(Copy)
+pub struct CounterSut {
+    pub value: u64
+}
+
+impl verify.Named<CounterAct> for CounterModel {
+    fn action_name(_m: Self, a: CounterAct) -> str {
+        match a {
+            .Increment => "increment"
+            .Reset => "reset"
+        }
+    }
+}
+
+impl verify.Model<CounterState, CounterAct> for CounterModel {
+    fn init(_m: Self, mut out: Vec<CounterState>) {
+        out.push(CounterState { value: 0 })
+    }
+
+    fn actions(_m: Self, s: CounterState, mut out: Vec<CounterAct>) {
+        if s.value < 2 {
+            out.push(.Increment)
+        }
+        if s.value > 0 {
+            out.push(.Reset)
+        }
+    }
+
+    fn step(_m: Self, s: CounterState, a: CounterAct) -> Option<CounterState> {
+        match a {
+            .Increment => {
+                if s.value < 2 {
+                    .Some(CounterState { value: s.value + 1 })
+                } else {
+                    .None
+                }
+            }
+            .Reset => {
+                if s.value > 0 {
+                    .Some(CounterState { value: 0 })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: CounterState, mut broken: Vec<verify.FailureId>) {
+        if s.value > 2 {
+            broken.push(verify.FailureId.invariant("counter", verify.FailureKind.Custom("bound")))
+        }
+    }
+}
+
+impl verify.Sut<CounterState, CounterAct> for CounterSut {
+    fn reset(mut sut: Self) {
+        sut.value = 0
+    }
+
+    fn apply(mut sut: Self, a: CounterAct) fails { verify.Refused } {
+        match a {
+            .Increment => {
+                if sut.value >= 2 {
+                    fail verify.Refused {}
+                }
+                sut.value += 1
+            }
+            .Reset => {
+                if sut.value == 0 {
+                    fail verify.Refused {}
+                }
+                sut.value = 0
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> CounterState {
+        CounterState { value: sut.value }
+    }
+}
+
+test "verify explore proves the finite counter" {
+    let sp = verify.spec<CounterModel, CounterState, CounterAct>(CounterModel {})
+    let explored = sp.try_explore(.{ name: "counter_spike", max_states: .Some(8), deadlock: true })
+    explored.verdict.assert_proved()
+}
+
+test "verify conform matches the counter SUT" {
+    let sp = verify.spec<CounterModel, CounterState, CounterAct>(CounterModel {})
+    let explored = sp.try_explore(.{ name: "counter_conform_space", max_states: .Some(8), deadlock: true })
+    let proof = sp.try_conform(explored.space, mut CounterSut { value: 0 }, .{ name: "counter_conform" })
+    proof.assert_proved()
+}

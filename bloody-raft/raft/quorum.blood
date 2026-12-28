@@ -1,0 +1,245 @@
+namespace raft.quorum
+
+@derive(Copy, Eq)
+pub enum VoteResult {
+    VotePending
+    VoteLost
+    VoteWon
+}
+
+impl std.Show for VoteResult {
+    fn show(value: Self, mut out: str) {
+        match value {
+            .VotePending => out.push("VotePending")
+            .VoteLost => out.push("VoteLost")
+            .VoteWon => out.push("VoteWon")
+        }
+    }
+}
+
+pub trait AckedIndexer {
+    fn acked_index(indexer: Self, voter_id: u64) -> Option<u64>
+}
+
+impl AckedIndexer for Map<u64, u64> {
+    fn acked_index(indexer: Map<u64, u64>, voter_id: u64) -> Option<u64> {
+        indexer.lookup(voter_id)
+    }
+}
+
+@derive(Eq)
+pub struct MajorityConfig {
+    pub voters: Set<u64> = Set.new()
+}
+
+@derive(Copy)
+priv struct DescribeRow {
+    id: u64
+    index: u64
+    found: bool
+    bar: u64
+}
+
+pub fn MajorityConfig.new(voters: Vec<u64>) -> MajorityConfig {
+    let config = MajorityConfig {}
+    for id in voters {
+        config.voters.insert(id)
+    }
+    config
+}
+
+pub fn MajorityConfig.len(config: MajorityConfig) -> u64 {
+    config.voters.len()
+}
+
+pub fn MajorityConfig.slice(config: MajorityConfig) -> Vec<u64> {
+    let ids: Vec<u64> = [id for id in config.voters.items_view()]
+    ids.sort()
+    ids
+}
+
+pub fn MajorityConfig.string(config: MajorityConfig) -> str {
+    let out = "("
+    let ids = config.slice()
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        std.text.push_hex_u64(mut out, ids[i], 0)
+    }
+    out.push(")")
+    out
+}
+
+impl std.Show for MajorityConfig {
+    fn show(value: Self, mut out: str) {
+        out.push(value.string())
+    }
+}
+
+pub fn index_string(index: u64) -> str {
+    if index == std.u64.MAX {
+        return "∞"
+    }
+    let out = ""
+    std.text.push_u64(mut out, index)
+    out
+}
+
+pub fn MajorityConfig.committed_index<A: AckedIndexer>(config: MajorityConfig, indexer: A) -> u64 {
+    let n = config.len()
+    if n == 0 {
+        return std.u64.MAX
+    }
+    let indexes: Vec<u64> = []
+    for id in config.slice() {
+        if AckedIndexer.acked_index(indexer, id) is .Some(index) {
+            indexes.push(index)
+        }
+    }
+    let missing = n - indexes.len()
+    indexes.reserve(missing)
+    while indexes.len() < n {
+        indexes.push(0)
+    }
+    indexes.sort()
+    let position = n - (n / 2 + 1)
+    indexes[position]
+}
+
+pub fn MajorityConfig.vote_result(config: MajorityConfig, votes: Map<u64, bool>) -> VoteResult {
+    let n = config.len()
+    if n == 0 {
+        return .VoteWon
+    }
+    let yes: u64 = 0
+    let missing: u64 = 0
+    for id in config.slice() {
+        if votes.lookup(id) is .Some(vote) {
+            if vote {
+                yes += 1
+            }
+        } else {
+            missing += 1
+        }
+    }
+    let quorum = n / 2 + 1
+    if yes >= quorum {
+        .VoteWon
+    } else if yes + missing >= quorum {
+        .VotePending
+    } else {
+        .VoteLost
+    }
+}
+
+pub fn MajorityConfig.describe<A: AckedIndexer>(config: MajorityConfig, indexer: A) -> str {
+    let n = config.len()
+    if n == 0 {
+        return "<empty majority quorum>"
+    }
+    let info: Vec<DescribeRow> = []
+    for id in config.slice() {
+        let acked = AckedIndexer.acked_index(indexer, id)
+        let found = acked is .Some(_)
+        let index = acked ?? 0
+        info.push(DescribeRow { id, index, found, bar: 0 })
+    }
+    info.sort_by { a, b =>
+        if a.index != b.index {
+            if a.index < b.index { Ordering.Less } else { Ordering.Greater }
+        } else if a.id != b.id {
+            if a.id < b.id { Ordering.Less } else { Ordering.Greater }
+        } else {
+            Ordering.Equal
+        }
+    }
+    for i in 1..info.len() {
+        let previous = info[i - 1]
+        let current = info[i]
+        info[i].bar = if previous.index < current.index { i } else { previous.bar }
+    }
+    info.sort_by { a, b =>
+        if a.id != b.id {
+            if a.id < b.id { Ordering.Less } else { Ordering.Greater }
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out = std.text.repeat(" ", n)
+    out.push("    idx\n")
+    for row in info {
+        if row.found {
+            out.push(std.text.repeat("x", row.bar))
+            out.push(">")
+            out.push(std.text.repeat(" ", n - row.bar))
+        } else {
+            out.push("?")
+            out.push(std.text.repeat(" ", n))
+        }
+        out.push(" ")
+        std.text.push_u64_pad_start(mut out, row.index, 5, std.text.Char(32))
+        out.push("    (id=")
+        std.text.push_hex_u64(mut out, row.id, 0)
+        out.push(")\n")
+    }
+    out
+}
+
+@derive(Eq)
+pub struct JointConfig {
+    pub first: MajorityConfig = MajorityConfig { voters: Set.new() }
+    pub second: MajorityConfig = MajorityConfig { voters: Set.new() }
+}
+
+pub fn JointConfig.ids(config: JointConfig) -> Set<u64> {
+    let ids: Set<u64> = Set.new()
+    for id in config.first.voters.items_view() {
+        ids.insert(id)
+    }
+    for id in config.second.voters.items_view() {
+        ids.insert(id)
+    }
+    ids
+}
+
+pub fn JointConfig.string(config: JointConfig) -> str {
+    let first = config.first.string()
+    if config.second.len() > 0 {
+        let out = first
+        out.push("&&")
+        out.push(config.second.string())
+        out
+    } else {
+        first
+    }
+}
+
+impl std.Show for JointConfig {
+    fn show(value: Self, mut out: str) {
+        out.push(value.string())
+    }
+}
+
+pub fn JointConfig.describe<A: AckedIndexer>(config: JointConfig, indexer: A) -> str {
+    MajorityConfig { voters: config.ids() }.describe(indexer)
+}
+
+pub fn JointConfig.committed_index<A: AckedIndexer>(config: JointConfig, indexer: A) -> u64 {
+    let first = config.first.committed_index(indexer)
+    let second = config.second.committed_index(indexer)
+    if first < second { first } else { second }
+}
+
+pub fn JointConfig.vote_result(config: JointConfig, votes: Map<u64, bool>) -> VoteResult {
+    let first = config.first.vote_result(votes)
+    let second = config.second.vote_result(votes)
+    if first == second {
+        first
+    } else if first is .VoteLost || second is .VoteLost {
+        .VoteLost
+    } else {
+        .VotePending
+    }
+}

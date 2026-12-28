@@ -1,0 +1,72 @@
+namespace raft.trace_oracle
+
+priv fn minimal_event() -> raft.TracingEvent {
+    base_event(.InitState)
+}
+
+test "trace NDJSON matches the minimal pinned event schema" {
+    let expected = "{\"tag\":\"trace\",\"event\":{\"name\":\"InitState\",\"nid\":\"1\",\"state\":{\"term\":1,\"vote\":\"0\",\"commit\":0},\"role\":\"StateFollower\",\"log\":0,\"conf\":[[],[]]}}\n"
+    assert raft.trace_ndjson(minimal_event())? == expected
+    provide { raft.TraceLogger.NDJSON } {
+        assert raft.TraceLogger.trace_event(minimal_event())? == expected
+    }
+}
+
+test "trace NDJSON preserves field order nested values and omitempty" {
+    provide { raft.TraceLogger.NDJSON } {
+        let output = raft.trace_events_ndjson(core_events())?
+        assert output.lines().len() == 6
+        assert output.contains("\"msg\":{\"type\":\"MsgApp\",\"term\":2,\"from\":\"1\",\"to\":\"2\",\"entries\":2,\"logTerm\":1,\"index\":3,\"commit\":3,\"vote\":\"0\",\"reject\":false,\"rejectHint\":0}")
+        assert output.contains("\"prop\":{\"match\":3,\"next\":4}")
+        assert output.contains("\"cc\":{\"changes\":[{\"nid\":\"2\",\"action\":\"AddNewServer\"},{\"nid\":\"3\",\"action\":\"AddLearner\"},{\"nid\":\"4\",\"action\":\"RemoveServer\"}]}")
+        assert output.contains("\"cc\":{\"newconf\":[\"1\",\"2\",\"3\"]}")
+        assert !output.contains("\"prop\":{}")
+        assert encoded_scenario("core")? == output
+    }
+}
+
+test "all nineteen pinned trace event names emit in order" {
+    provide { raft.TraceLogger.NDJSON } {
+        let output = encoded_scenario("names")?
+        let lines = output.lines()
+        assert lines.len() == 19
+        let names = ["InitState", "BecomeCandidate", "BecomeFollower", "BecomeLeader", "Commit", "Replicate", "ChangeConf", "ApplyConfChange", "Ready", "SendAppendEntriesRequest", "ReceiveAppendEntriesRequest", "SendAppendEntriesResponse", "ReceiveAppendEntriesResponse", "SendRequestVoteRequest", "ReceiveRequestVoteRequest", "SendRequestVoteResponse", "ReceiveRequestVoteResponse", "SendSnapshot", "ReceiveSnapshot"]
+        for i in 0..names.len() {
+            assert lines[i].contains("\"name\":\"${names[i]}\"")
+        }
+    }
+}
+
+test "trace NDJSON rejects a conf value without exactly two lists" {
+    let event = raft.TracingEvent { conf: [[]] }
+    let actual = try {
+        let _ = raft.trace_ndjson(event)?
+        0u64
+    } catch {
+        raft.TraceError.InvalidConf { actual } => actual
+    }
+    assert actual == 1
+}
+
+test "trace helpers sort conf IDs and normalize snapshot messages" {
+    assert raft.format_conf([3, 1, 2]) == ["1", "2", "3"]
+    let message = raft.raftpb.Message {
+        message_type: .Some(.MsgSnap),
+        from_id: .Some(1),
+        to_id: .Some(2),
+        term: .Some(2),
+        log_term: .Some(9),
+        index: .Some(9),
+        entries: [raft.raftpb.Entry {}, raft.raftpb.Entry {}],
+        snapshot: .Some(raft.raftpb.Snapshot {
+            metadata: .Some(raft.raftpb.SnapshotMetadata { index: .Some(7) }),
+        }),
+    }
+    let traced = raft.make_tracing_message(message)
+    assert traced.message_type == "MsgSnap"
+    assert traced.entries == 7
+    assert traced.index == 0
+    assert traced.log_term == 0
+    assert traced.from_id == "1"
+    assert traced.to_id == "2"
+}

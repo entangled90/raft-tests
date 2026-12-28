@@ -1,0 +1,111 @@
+namespace raft.quorum
+
+priv fn config(ids: Vec<u64>) -> MajorityConfig {
+    MajorityConfig.new(ids)
+}
+
+priv fn indexer(entries: Vec<(u64, u64)>) -> Map<u64, u64> {
+    let indexes: Map<u64, u64> = Map.new()
+    for entry in entries {
+        indexes.insert(entry.0, entry.1)
+    }
+    indexes
+}
+
+priv fn votes(entries: Vec<(u64, bool)>) -> Map<u64, bool> {
+    let votes: Map<u64, bool> = Map.new()
+    for entry in entries {
+        votes.insert(entry.0, entry.1)
+    }
+    votes
+}
+
+test "majority config sorts ids and deduplicates like a Go map" {
+    let value = config([16, 0, 2, 16, 1, 255])
+    assert value.slice() == [0, 1, 2, 16, 255]
+    assert value.len() == 5
+    assert value.string() == "(0 1 2 10 ff)"
+    assert std.text.show(value) == "(0 1 2 10 ff)"
+    assert config([]).string() == "()"
+    assert config([]).slice().is_empty()
+}
+
+test "majority committed index handles empty missing zero and large configs" {
+    assert config([]).committed_index(indexer([])) == std.u64.MAX
+    assert config([1]).committed_index(indexer([])) == 0
+    assert config([1]).committed_index(indexer([(1, 0)])) == 0
+    assert config([1]).committed_index(indexer([(1, 12)])) == 12
+    assert config([1, 2]).committed_index(indexer([(1, 12)])) == 0
+    assert config([1, 2]).committed_index(indexer([(1, 12), (2, 5)])) == 5
+    assert config([1, 2, 3]).committed_index(indexer([(1, 12), (2, 5)])) == 5
+    assert config([1, 2, 3]).committed_index(indexer([(1, 12), (2, 5), (3, 4)])) == 5
+    assert config([1, 2, 3]).committed_index(indexer([(1, 100), (2, 101), (3, 103)])) == 101
+
+    let large = config([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    let acknowledgements = indexer([
+        (1, 10),
+        (2, 20),
+        (3, 30),
+        (4, 40),
+        (5, 50),
+        (6, 60),
+        (7, 70),
+        (8, 80),
+        (9, 90),
+    ])
+    assert large.committed_index(acknowledgements) == 50
+}
+
+test "majority vote result matches quorum and ignores extra votes" {
+    assert config([]).vote_result(votes([])) is .VoteWon
+    assert config([1]).vote_result(votes([])) is .VotePending
+    assert config([1]).vote_result(votes([(1, false)])) is .VoteLost
+    assert config([1]).vote_result(votes([(1, true)])) is .VoteWon
+    assert config([4, 8]).vote_result(votes([(4, false), (8, true)])) is .VoteLost
+    assert config([4, 8]).vote_result(votes([(4, true)])) is .VotePending
+    assert config([2, 4, 7]).vote_result(votes([(2, true), (4, true)])) is .VoteWon
+    assert config([2, 4, 7]).vote_result(votes([(2, false), (4, false)])) is .VoteLost
+    assert config([2, 4, 7]).vote_result(votes([(2, true), (99, false)])) is .VotePending
+    assert std.text.show(VoteResult.VotePending) == "VotePending"
+    assert std.text.show(VoteResult.VoteLost) == "VoteLost"
+    assert std.text.show(VoteResult.VoteWon) == "VoteWon"
+}
+
+test "majority describe matches all upstream examples" {
+    let value = config([1, 2, 3])
+    assert value.describe(indexer([(1, 101), (2, 102), (3, 103)])) == "       idx\n>      101    (id=1)\nx>     102    (id=2)\nxx>    103    (id=3)\n"
+    assert value.describe(indexer([(1, 100), (2, 100), (3, 100)])) == "       idx\n>      100    (id=1)\n>      100    (id=2)\n>      100    (id=3)\n"
+    assert value.describe(indexer([(1, 100), (2, 102), (3, 102)])) == "       idx\n>      100    (id=1)\nx>     102    (id=2)\nx>     102    (id=3)\n"
+    assert value.describe(indexer([(1, 101), (3, 103)])) == "       idx\nx>     101    (id=1)\n?        0    (id=2)\nxx>    103    (id=3)\n"
+    assert config([]).describe(indexer([])) == "<empty majority quorum>"
+}
+
+test "joint config preserves both majorities and deterministic union order" {
+    let first = config([1, 2, 3])
+    let second = config([2, 3, 4])
+    let joint = JointConfig { first, second }
+    assert joint.string() == "(1 2 3)&&(2 3 4)"
+    let ids: Vec<u64> = [id for id in joint.ids().items_view()]
+    ids.sort()
+    assert ids == [1, 2, 3, 4]
+    assert JointConfig { first: config([1, 2]), second: config([]) }.string() == "(1 2)"
+
+    let acknowledgements = indexer([(1, 100), (2, 100), (3, 99), (4, 98)])
+    assert joint.committed_index(acknowledgements) == 99
+    let swapped = JointConfig { first: joint.second.clone(), second: joint.first.clone() }
+    assert swapped.committed_index(acknowledgements) == 99
+    assert joint.describe(acknowledgements) == swapped.describe(acknowledgements)
+
+    assert joint.vote_result(votes([(2, true), (3, true)])) is .VoteWon
+    assert joint.vote_result(votes([(1, true), (2, true), (3, false)])) is .VotePending
+    assert joint.vote_result(votes([(1, true), (2, true)])) is .VotePending
+    assert swapped.vote_result(votes([(2, true), (3, true)])) is .VoteWon
+    assert JointConfig {}.vote_result(votes([])) is .VoteWon
+    assert JointConfig {}.committed_index(indexer([])) == std.u64.MAX
+}
+
+test "index formatting includes the upstream infinity sentinel" {
+    assert index_string(0) == "0"
+    assert index_string(12345) == "12345"
+    assert index_string(std.u64.MAX) == "∞"
+}

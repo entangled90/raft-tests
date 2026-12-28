@@ -1,0 +1,84 @@
+namespace raft.spikes
+
+test "internal entries and options" {
+    let entries: Vec<Entry> = [
+        Entry { term: 1, index: 1 },
+        Entry { term: 2, index: 2 },
+    ]
+    let found = entry_at(entries, 2)
+    assert found is .Some(e) && e.term == 2
+    assert entry_at(entries, 9) is .None
+    let copied = entries.clone()
+    assert copied.len() == 2 && entries.len() == 2
+}
+
+test "message and Ready boundaries clone entry vectors" {
+    let message = Message { entries: [Entry { term: 3, index: 7 }] }
+    let ready = ready_from_message(message)
+    assert ready.entries.len() == 1
+    assert ready.entries[0] == Entry { term: 3, index: 7 }
+    assert message.entries.len() == 1
+}
+
+test "map keys are sorted explicitly" {
+    let m: Map<u64, u64> = Map.new()
+    m.insert(3, 30)
+    m.insert(1, 10)
+    m.insert(2, 20)
+    let keys = sorted_keys(m)
+    assert keys.len() == 3
+    assert keys[0] == 1 && keys[1] == 2 && keys[2] == 3
+}
+
+test "set items are sorted explicitly" {
+    let s: Set<u64> = Set.new()
+    s.insert(9)
+    s.insert(2)
+    s.insert(5)
+    let items = sorted_set_items(s)
+    assert items.len() == 3
+    assert items[0] == 2 && items[1] == 5 && items[2] == 9
+}
+
+test "progress borrow ends before replacement" {
+    let m: Map<u64, Progress> = Map.new()
+    record_matched(mut m, 2, 4)
+    assert next_index(m, 2) == .Some(5)
+    let p = m.get_view(2)
+    assert p is .Some(value) && value.matched == 4 && value.next == 5
+    record_matched(mut m, 2, 5)
+    assert next_index(m, 2) == .Some(5)
+}
+
+test "typed failures and defaults" {
+    let compacted = try {
+        storage_read(0)?
+    } catch {
+        SpikeError.Compacted => 7
+        SpikeError.Unavailable => 9
+    }
+    assert compacted == 7
+    assert (storage_read(3) ?? 0) == 3
+}
+
+test "generic storage is statically dispatched" {
+    let storage = MemoryStorage { value: 40 }
+    assert read_with(storage, 2) == 42
+}
+
+test "service effects are explicit" {
+    provide { SpikeRandom.Fixed } {
+        assert read_random() == 42
+    }
+}
+
+test "public outcomes expose ordered effects and owned mutation" {
+    let core = SpikeCore { value: 1 }
+    let outcome = apply_batch(mut core, [2, 3])
+    assert core.value == 6
+    assert outcome.value == 6
+    assert outcome.effects.len() == 3
+    assert outcome.effects[0] == SpikeEffect.Add { amount: 2 }
+    assert outcome.effects[1] == SpikeEffect.Add { amount: 3 }
+    assert outcome.effects[2] == SpikeEffect.Snapshot { value: 6 }
+}

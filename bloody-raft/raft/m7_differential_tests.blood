@@ -1,0 +1,56 @@
+namespace raft.m7_oracle
+
+priv fn smoke_scenario() -> str {
+    "schema=bloody-raft-m7-differential-v1\nscenario=smoke\nseed=5489\npeers=1\nasync=false\nready empty\nadvance -\ncampaign\nready campaign\npersist campaign\nadvance -\nready leader\npersist leader\napply leader\nadvance leader\nready final\nadvance final\n"
+}
+
+priv fn operation_count(output: str) -> u64 {
+    let count: u64 = 0
+    for line in output.lines() {
+        if line.starts_with("op=") {
+            count += 1
+        }
+    }
+    count
+}
+
+test "M7 differential smoke scenario is deterministic and emits every operation" {
+    let first = differential_scenario(smoke_scenario())?
+    let second = differential_scenario(smoke_scenario())?
+    assert first == second
+    assert first.starts_with("schema=bloody-raft-m7-differential-v1\nscenario=smoke\nseed=5489\npeers=1\nasync=false\nop=0 operation=new\n")
+    assert first.contains("op=1 operation=ready empty\ndetail=ready=soft=none hard=none entries=[] committed=[] messages=[] snapshot=none read-states=[] must-sync=false\n")
+    assert first.contains("op=4 operation=ready campaign\ndetail=ready=soft=0:1")
+    assert first.contains("op=11 operation=ready final\n")
+}
+
+test "M7 shared differential scenarios replay every operation deterministically" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, u64)> = [
+            ("scripts/oracle/m7/testdata/sync.scenario", 26),
+            ("scripts/oracle/m7/testdata/messages.scenario", 22),
+            ("scripts/oracle/m7/testdata/confchange.scenario", 33),
+            ("scripts/oracle/m7/testdata/async.scenario", 20),
+        ]
+        for case in cases {
+            let text = raft.test_paths.read_repository_text(case.0)?
+            let first = differential_scenario(text)?
+            let second = differential_scenario(raft.test_paths.read_repository_text(case.0)?)?
+            assert first == second
+            assert operation_count(first) == case.1
+        }
+        let sync = differential_scenario(raft.test_paths.read_repository_text("scripts/oracle/m7/testdata/sync.scenario")?)?
+        assert sync.contains("error=raft proposal dropped\n")
+        assert sync.contains("error=two accepted Ready structs without call to Advance\n")
+        assert sync.contains("error=raft: cannot step raft local message\n")
+        let messages = differential_scenario(raft.test_paths.read_repository_text("scripts/oracle/m7/testdata/messages.scenario")?)?
+        assert messages.contains("error=raft: cannot step as peer not found\n")
+        let confchange = differential_scenario(raft.test_paths.read_repository_text("scripts/oracle/m7/testdata/confchange.scenario")?)?
+        assert confchange.contains("detail=conf-states=[08011801180218032801]\n")
+        assert confchange.contains("detail=conf-states=[08012800]\n")
+        let asynchronous = differential_scenario(raft.test_paths.read_repository_text("scripts/oracle/m7/testdata/async.scenario")?)?
+        assert asynchronous.contains("error=Advance must not be called when using AsyncStorageWrites\n")
+        assert asynchronous.contains("error=applied(2) is out of range [prevApplied(1), committed(1)]\n")
+        assert asynchronous.contains("op=9 operation=ready gated\ndetail=ready=soft=none hard=none entries=[] committed=[] messages=[] snapshot=none read-states=[] must-sync=false\n")
+    }
+}

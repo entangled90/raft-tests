@@ -1,0 +1,335 @@
+namespace raft.confchange
+
+@derive(Eq)
+pub enum ConfChangeError {
+    Message { message: str }
+}
+
+impl std.Show for ConfChangeError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Message { message } => out.push(message)
+        }
+    }
+}
+
+pub struct Changer {
+    pub tracker: raft.tracker.ProgressTracker = raft.tracker.make_progress_tracker(0, 0)
+    pub last_index: u64 = 0
+}
+
+pub fn Changer.commit(mut changer: Changer, move config: raft.tracker.Config, move progress: Map<u64, raft.tracker.Progress>) {
+    changer.tracker.config = config
+    changer.tracker.progress = progress
+}
+
+priv fn sorted_ids(values: Set<u64>) -> Vec<u64> {
+    let ids: Vec<u64> = [id for id in values.items_view()]
+    ids.sort()
+    ids
+}
+
+priv fn optional_sorted_ids(values: Option<Set<u64>>) -> Vec<u64> {
+    if values is .Some(items) {
+        sorted_ids(items)
+    } else {
+        []
+    }
+}
+
+priv fn set_add(values: Option<Set<u64>>, id: u64) -> Option<Set<u64>> {
+    let items = if values is .Some(existing) { existing.clone() } else { Set.new() }
+    items.insert(id)
+    .Some(items)
+}
+
+priv fn set_delete(values: Option<Set<u64>>, id: u64) -> Option<Set<u64>> {
+    if values is .Some(existing) {
+        let items = existing.clone()
+        items.remove(id)
+        if items.len() == 0 {
+            .None
+        } else {
+            .Some(items)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn joint(config: raft.tracker.Config) -> bool {
+    config.voters.second.len() > 0
+}
+
+priv fn clone_progress(progress: Map<u64, raft.tracker.Progress>) -> Map<u64, raft.tracker.Progress> {
+    let cloned: Map<u64, raft.tracker.Progress> = Map.new()
+    let ids = progress.keys()
+    ids.sort()
+    for id in ids {
+        if progress.get_cloned(id) is .Some(value) {
+            cloned.insert(id, value)
+        }
+    }
+    cloned
+}
+
+priv fn check_invariants(config: raft.tracker.Config, progress: Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let voter_ids = config.voters.ids()
+    for id in sorted_ids(voter_ids) {
+        if !progress.contains(id) {
+            fail .Message { message: "no progress for $id" }
+        }
+    }
+    for id in optional_sorted_ids(config.learners) {
+        if !progress.contains(id) {
+            fail .Message { message: "no progress for $id" }
+        }
+    }
+    for id in optional_sorted_ids(config.learners_next) {
+        if !progress.contains(id) {
+            fail .Message { message: "no progress for $id" }
+        }
+    }
+    for id in optional_sorted_ids(config.learners_next) {
+        if !config.voters.second.voters.contains(id) {
+            fail .Message { message: "$id is in LearnersNext, but not Voters[1]" }
+        }
+        if progress.get_view(id) is .Some(value) {
+            if value.is_learner {
+                fail .Message { message: "$id is in LearnersNext, but is already marked as learner" }
+            }
+        }
+    }
+    for id in optional_sorted_ids(config.learners) {
+        if config.voters.second.voters.contains(id) {
+            fail .Message { message: "$id is in Learners and Voters[1]" }
+        }
+        if config.voters.first.voters.contains(id) {
+            fail .Message { message: "$id is in Learners and Voters[0]" }
+        }
+        if progress.get_view(id) is .Some(value) {
+            if !value.is_learner {
+                fail .Message { message: "$id is in Learners, but is not marked as learner" }
+            }
+        }
+    }
+    if !joint(config) {
+        if config.learners_next is .Some(_) {
+            fail .Message { message: "cfg.LearnersNext must be nil when not joint" }
+        }
+        if config.auto_leave {
+            fail .Message { message: "AutoLeave must be false when not joint" }
+        }
+    }
+}
+
+priv fn check_and_return(move config: raft.tracker.Config, move progress: Map<u64, raft.tracker.Progress>) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    check_invariants(config, progress)?
+    (config, progress)
+}
+
+priv fn check_and_copy(changer: Changer) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let config = changer.tracker.config.clone_config()
+    let progress = clone_progress(changer.tracker.progress)
+    check_and_return(move config, move progress)?
+}
+
+priv fn init_progress(changer: Changer, mut config: raft.tracker.Config, mut progress: Map<u64, raft.tracker.Progress>, id: u64, is_learner: bool) {
+    if is_learner {
+        config.learners = set_add(config.learners, id)
+    } else {
+        config.voters.first.voters.insert(id)
+    }
+    let next = std.num.max(changer.last_index, 1)
+    let created = raft.tracker.Progress.new(
+        0,
+        next,
+        move raft.tracker.Inflights.new(changer.tracker.max_inflight, changer.tracker.max_inflight_bytes),
+    )
+    created.is_learner = is_learner
+    created.recent_active = true
+    progress.insert(id, created)
+}
+
+priv fn remove(mut config: raft.tracker.Config, mut progress: Map<u64, raft.tracker.Progress>, id: u64) {
+    if !progress.contains(id) {
+        return
+    }
+    config.voters.first.voters.remove(id)
+    config.learners = set_delete(config.learners, id)
+    config.learners_next = set_delete(config.learners_next, id)
+    if !config.voters.second.voters.contains(id) {
+        let _ = progress.remove(id)
+    }
+}
+
+priv fn make_voter(changer: Changer, mut config: raft.tracker.Config, mut progress: Map<u64, raft.tracker.Progress>, id: u64) {
+    if progress.get_cloned(id) is .Some(updated) {
+        updated.is_learner = false
+        progress.insert(id, updated)
+        config.learners = set_delete(config.learners, id)
+        config.learners_next = set_delete(config.learners_next, id)
+        let _ = config.voters.first.voters.insert(id)
+    } else {
+        init_progress(changer, mut config, mut progress, id, false)
+    }
+}
+
+priv fn make_learner(changer: Changer, mut config: raft.tracker.Config, mut progress: Map<u64, raft.tracker.Progress>, id: u64) {
+    if progress.get_cloned(id) is .Some(updated) {
+        if updated.is_learner {
+            return
+        }
+        remove(mut config, mut progress, id)
+        if config.voters.second.voters.contains(id) {
+            progress.insert(id, updated)
+            config.learners_next = set_add(config.learners_next, id)
+        } else {
+            updated.is_learner = true
+            progress.insert(id, updated)
+            config.learners = set_add(config.learners, id)
+        }
+    } else {
+        init_progress(changer, mut config, mut progress, id, true)
+    }
+}
+
+priv fn apply(changer: Changer, mut config: raft.tracker.Config, mut progress: Map<u64, raft.tracker.Progress>, changes: Vec<raft.raftpb.ConfChangeSingle>) fails { ConfChangeError } {
+    for change in changes {
+        let id = change.node_id ?? 0
+        if id == 0 {
+            continue
+        }
+        match change.change_type ?? .ConfChangeAddNode {
+            .ConfChangeAddNode => make_voter(changer, mut config, mut progress, id)
+            .ConfChangeAddLearnerNode => make_learner(changer, mut config, mut progress, id)
+            .ConfChangeRemoveNode => remove(mut config, mut progress, id)
+            .ConfChangeUpdateNode => {}
+            .Unknown { value } => fail .Message { message: "unexpected conf type $value" }
+        }
+    }
+    if config.voters.first.len() == 0 {
+        fail .Message { message: "removed all voters" }
+    }
+}
+
+pub fn Changer.enter_joint(changer: Changer, auto_leave: bool, changes: Vec<raft.raftpb.ConfChangeSingle>) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let (config, progress) = check_and_copy(changer)?
+    if joint(config) {
+        fail .Message { message: "config is already joint" }
+    }
+    if config.voters.first.len() == 0 {
+        fail .Message { message: "can't make a zero-voter config joint" }
+    }
+    config.voters.second = raft.quorum.MajorityConfig { voters: config.voters.first.voters.clone() }
+    apply(changer, mut config, mut progress, changes)?
+    config.auto_leave = auto_leave
+    check_and_return(move config, move progress)?
+}
+
+pub fn Changer.leave_joint(changer: Changer) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let (config, progress) = check_and_copy(changer)?
+    if !joint(config) {
+        fail .Message { message: "can't leave a non-joint config" }
+    }
+    for id in optional_sorted_ids(config.learners_next) {
+        config.learners = set_add(config.learners, id)
+        if progress.get_cloned(id) is .Some(updated) {
+            updated.is_learner = true
+            progress.insert(id, updated)
+        }
+    }
+    config.learners_next = .None
+    for id in sorted_ids(config.voters.second.voters) {
+        let is_voter = config.voters.first.voters.contains(id)
+        let is_learner = if config.learners is .Some(items) { items.contains(id) } else { false }
+        if !is_voter && !is_learner {
+            let _ = progress.remove(id)
+        }
+    }
+    config.voters.second = raft.quorum.MajorityConfig {}
+    config.auto_leave = false
+    check_and_return(move config, move progress)?
+}
+
+priv fn symmetric_difference(left: Set<u64>, right: Set<u64>) -> u64 {
+    let count: u64 = 0
+    for id in sorted_ids(left) {
+        if !right.contains(id) {
+            count += 1
+        }
+    }
+    for id in sorted_ids(right) {
+        if !left.contains(id) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn Changer.simple(changer: Changer, changes: Vec<raft.raftpb.ConfChangeSingle>) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let (config, progress) = check_and_copy(changer)?
+    if joint(config) {
+        fail .Message { message: "can't apply simple config change in joint config" }
+    }
+    apply(changer, mut config, mut progress, changes)?
+    if symmetric_difference(changer.tracker.config.voters.first.voters, config.voters.first.voters) > 1 {
+        fail .Message { message: "more than one voter changed without entering joint config" }
+    }
+    check_and_return(move config, move progress)?
+}
+
+priv fn to_conf_change_single(state: raft.raftpb.ConfState) -> (Vec<raft.raftpb.ConfChangeSingle>, Vec<raft.raftpb.ConfChangeSingle>) {
+    let outgoing: Vec<raft.raftpb.ConfChangeSingle> = []
+    let incoming: Vec<raft.raftpb.ConfChangeSingle> = []
+    for id in state.voters_outgoing {
+        outgoing.push(raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(id) })
+    }
+    for id in state.voters_outgoing {
+        incoming.push(raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(id) })
+    }
+    for id in state.voters {
+        incoming.push(raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddNode), node_id: .Some(id) })
+    }
+    for id in state.learners {
+        incoming.push(raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id) })
+    }
+    for id in state.learners_next {
+        incoming.push(raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(id) })
+    }
+    (outgoing, incoming)
+}
+
+pub fn restore(changer: Changer, state: raft.raftpb.ConfState) -> (raft.tracker.Config, Map<u64, raft.tracker.Progress>) fails { ConfChangeError } {
+    let (outgoing, incoming) = to_conf_change_single(state)
+    let working = changer.clone()
+    if outgoing.len() == 0 {
+        for change in incoming {
+            let (config, progress) = working.simple([change.clone()])?
+            working.commit(move config, move progress)
+        }
+    } else {
+        for change in outgoing {
+            let (config, progress) = working.simple([change.clone()])?
+            working.commit(move config, move progress)
+        }
+        let (config, progress) = working.enter_joint(state.auto_leave ?? false, incoming)?
+        working.commit(move config, move progress)
+    }
+    (working.tracker.config, working.tracker.progress)
+}
+
+pub fn describe(changes: Vec<raft.raftpb.ConfChangeSingle>) -> str {
+    let out = ""
+    for i in 0..changes.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        let change = changes[i]
+        let change_type = change.change_type ?? .ConfChangeAddNode
+        let type_name = raft.raftpb.conf_change_type_string(change_type)
+        let id = change.node_id ?? 0
+        out.push("$type_name($id)")
+    }
+    out
+}

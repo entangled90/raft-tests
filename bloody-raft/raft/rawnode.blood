@@ -1,0 +1,399 @@
+namespace raft
+
+@derive(Copy, Eq)
+pub enum RawNodeError {
+    StepLocalMessage
+    StepPeerNotFound
+    ReadyAlreadyAccepted
+    AdvanceWithAsyncStorageWrites
+}
+
+impl std.Show for RawNodeError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .StepLocalMessage => out.push("raft: cannot step raft local message")
+            .StepPeerNotFound => out.push("raft: cannot step as peer not found")
+            .ReadyAlreadyAccepted => out.push("two accepted Ready structs without call to Advance")
+            .AdvanceWithAsyncStorageWrites => out.push("Advance must not be called when using AsyncStorageWrites")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SnapshotStatus {
+    SnapshotFinish
+    SnapshotFailure
+}
+
+@derive(Copy, Eq)
+pub enum ProgressType {
+    ProgressTypePeer
+    ProgressTypeLearner
+}
+
+pub struct Ready {
+    pub soft_state: Option<SoftState> = .None
+    pub hard_state: Option<raft.raftpb.HardState> = .None
+    pub read_states: Vec<ReadState> = []
+    pub entries: Vec<raft.raftpb.Entry> = []
+    pub snapshot: Option<raft.raftpb.Snapshot> = .None
+    pub committed_entries: Vec<raft.raftpb.Entry> = []
+    pub messages: Vec<raft.raftpb.Message> = []
+    pub must_sync: bool = false
+}
+
+pub struct RawNode<S: Storage> {
+    pub raft: Raft<S>
+    priv async_storage_writes: bool = false
+    priv prev_soft_st: SoftState = SoftState {}
+    priv prev_hard_st: raft.raftpb.HardState = raft.raftpb.HardState {}
+    priv steps_on_advance: Vec<raft.raftpb.Message> = []
+}
+
+pub fn RawNode.new<S: Storage>(move config: Config<S>) -> RawNode<S> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let async_storage_writes = config.async_storage_writes
+    let node = Raft.new(move config)?
+    let prev_soft_st = node.soft_state()
+    let prev_hard_st = node.hard_state()
+    RawNode { raft: node, async_storage_writes, prev_soft_st, prev_hard_st }
+}
+
+pub fn RawNode.tick<S: Storage>(mut raw: RawNode<S>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    raw.raft.tick()?
+}
+
+pub fn RawNode.tick_quiesced<S: Storage>(mut raw: RawNode<S>) {
+    raw.raft.tick_quiesced()
+}
+
+pub fn RawNode.campaign<S: Storage>(mut raw: RawNode<S>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    raw.raft.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgHup) }))?
+}
+
+pub fn RawNode.propose<S: Storage>(mut raw: RawNode<S>, move data: Vec<u8>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let id = raw.raft.id
+    raw.raft.step(.Some(raft.raftpb.Message {
+        from_id: .Some(id),
+        message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { data: .Some(data) }],
+    }))?
+}
+
+pub fn RawNode.propose_conf_change<S: Storage>(mut raw: RawNode<S>, move change: Option<raft.raftpb.ConfChangeI>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let message = conf_change_to_msg(move change)
+    raw.raft.step(.Some(message))?
+}
+
+pub fn RawNode.apply_conf_change<S: Storage>(mut raw: RawNode<S>, move change: raft.raftpb.ConfChangeI) -> raft.raftpb.ConfState fails { LogError, RaftError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError } {
+    raw.raft.apply_conf_change(raft.raftpb.conf_change_as_v2(move change))?
+}
+
+pub fn RawNode.step<S: Storage>(mut raw: RawNode<S>, move message: raft.raftpb.Message) -> StepOutcome fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    let message_type = message.message_type ?? .MsgHup
+    let from = message.from_id ?? NONE
+    if is_local_msg(message_type) && !is_local_msg_target(from) {
+        fail RawNodeError.StepLocalMessage
+    }
+    if is_response_msg(message_type) && !is_local_msg_target(from) && !raw.raft.trk.progress.contains(from) {
+        fail RawNodeError.StepPeerNotFound
+    }
+    raw.raft.step(.Some(message))?
+}
+
+pub fn RawNode.status<S: Storage>(raw: RawNode<S>) -> Status {
+    raw.raft.status()
+}
+
+pub fn RawNode.basic_status<S: Storage>(raw: RawNode<S>) -> BasicStatus {
+    BasicStatus {
+        id: raw.raft.id,
+        hard_state: raw.raft.hard_state(),
+        soft_state: raw.raft.soft_state(),
+        applied: raw.raft.raft_log.applied,
+        lead_transferee: raw.raft.lead_transferee,
+    }
+}
+
+pub fn RawNode.with_progress<S: Storage>(raw: RawNode<S>, f: |u64, ProgressType, view raft.tracker.Progress| -> ()) {
+    let ids = raw.raft.trk.progress.keys()
+    ids.sort()
+    for id in ids {
+        if raw.raft.trk.progress.get_view(id) is .Some(progress) {
+            let progress_type = if progress.is_learner { ProgressType.ProgressTypeLearner } else { ProgressType.ProgressTypePeer }
+            f(id, progress_type, progress)
+        }
+    }
+}
+
+pub fn RawNode.report_unreachable<S: Storage>(mut raw: RawNode<S>, id: u64) -> Option<StepOutcome> {
+    try {
+        raw.raft.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgUnreachable),
+            from_id: .Some(id),
+        }))?
+    }
+}
+
+pub fn RawNode.report_snapshot<S: Storage>(mut raw: RawNode<S>, id: u64, status: SnapshotStatus) -> Option<StepOutcome> {
+    let reject = status is .SnapshotFailure
+    try {
+        raw.raft.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgSnapStatus),
+            from_id: .Some(id),
+            reject: .Some(reject),
+        }))?
+    }
+}
+
+pub fn RawNode.transfer_leader<S: Storage>(mut raw: RawNode<S>, transferee: u64) -> Option<StepOutcome> {
+    try {
+        raw.raft.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgTransferLeader),
+            from_id: .Some(transferee),
+        }))?
+    }
+}
+
+pub fn RawNode.forget_leader<S: Storage>(mut raw: RawNode<S>) -> StepOutcome fails { LogError, RaftError, raft.tracker.TrackerError } {
+    raw.raft.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgForgetLeader) }))?
+}
+
+pub fn RawNode.read_index<S: Storage>(mut raw: RawNode<S>, move request_ctx: Vec<u8>) -> Option<StepOutcome> {
+    try {
+        raw.raft.step(.Some(raft.raftpb.Message {
+            message_type: .Some(.MsgReadIndex),
+            entries: [raft.raftpb.Entry { data: .Some(request_ctx) }],
+        }))?
+    }
+}
+
+pub fn must_sync(state: Option<raft.raftpb.HardState>, previous: Option<raft.raftpb.HardState>, entries_count: u64) -> bool {
+    let current = state.clone().unwrap_or(raft.raftpb.HardState {})
+    let prior = previous.clone().unwrap_or(raft.raftpb.HardState {})
+    entries_count != 0 || (current.vote ?? 0) != (prior.vote ?? 0) || (current.term ?? 0) != (prior.term ?? 0)
+}
+
+priv fn need_storage_append_msg<S: Storage>(node: Raft<S>, ready: Ready) -> bool {
+    !ready.entries.is_empty() || !is_empty_hard_state(ready.hard_state) || !is_empty_snap(ready.snapshot) || !node.msgs_after_append.is_empty()
+}
+
+priv fn new_storage_append_msg<S: Storage>(node: Raft<S>, ready: Ready) -> raft.raftpb.Message fails { LogError } {
+    let message = raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppend),
+        to_id: .Some(LOCAL_APPEND_THREAD),
+        from_id: .Some(node.id),
+        entries: ready.entries.clone(),
+        responses: node.msgs_after_append.clone(),
+    }
+    if !is_empty_hard_state(ready.hard_state) {
+        let state = ready.hard_state.clone().unwrap_or(raft.raftpb.HardState {})
+        message.term = .Some(state.term ?? 0)
+        message.vote = .Some(state.vote ?? 0)
+        message.commit = .Some(state.commit ?? 0)
+    }
+    if !is_empty_snap(ready.snapshot) {
+        message.snapshot = ready.snapshot.clone()
+    }
+    if need_storage_append_resp_msg(node, ready) {
+        let response = new_storage_append_resp_msg(node, ready)?
+        message.responses.push(response)
+    }
+    message
+}
+
+priv fn need_storage_append_resp_msg<S: Storage>(node: Raft<S>, ready: Ready) -> bool {
+    node.raft_log.has_next_or_in_progress_unstable_entries() || !is_empty_snap(ready.snapshot)
+}
+
+priv fn new_storage_append_resp_msg<S: Storage>(node: Raft<S>, ready: Ready) -> raft.raftpb.Message fails { LogError } {
+    let message = raft.raftpb.Message {
+        message_type: .Some(.MsgStorageAppendResp),
+        to_id: .Some(node.id),
+        from_id: .Some(LOCAL_APPEND_THREAD),
+        term: .Some(node.term),
+    }
+    if node.raft_log.has_next_or_in_progress_unstable_entries() {
+        let last = node.raft_log.last_entry_id()?
+        message.index = .Some(last.index)
+        message.log_term = .Some(last.term)
+    }
+    if !is_empty_snap(ready.snapshot) {
+        message.snapshot = ready.snapshot.clone()
+    }
+    message
+}
+
+priv fn new_storage_apply_resp_msg(id: u64, entries: Vec<raft.raftpb.Entry>) -> raft.raftpb.Message {
+    raft.raftpb.Message {
+        message_type: .Some(.MsgStorageApplyResp),
+        to_id: .Some(id),
+        from_id: .Some(LOCAL_APPLY_THREAD),
+        term: .Some(0),
+        entries: entries.clone(),
+    }
+}
+
+priv fn new_storage_apply_msg(id: u64, entries: Vec<raft.raftpb.Entry>) -> raft.raftpb.Message {
+    raft.raftpb.Message {
+        message_type: .Some(.MsgStorageApply),
+        to_id: .Some(LOCAL_APPLY_THREAD),
+        from_id: .Some(id),
+        term: .Some(0),
+        entries: entries.clone(),
+        responses: [new_storage_apply_resp_msg(id, entries)],
+    }
+}
+
+pub fn RawNode.ready_without_accept<S: Storage>(raw: RawNode<S>) -> Ready fails { LogError } {
+    let allow_unstable = !raw.async_storage_writes
+    let ready = Ready {
+        entries: raw.raft.raft_log.next_unstable_entries()?,
+        committed_entries: raw.raft.raft_log.next_committed_entries(allow_unstable)?,
+        messages: raw.raft.msgs.clone(),
+    }
+    let soft_state = raw.raft.soft_state()
+    if !soft_state_equal(soft_state, raw.prev_soft_st) {
+        ready.soft_state = .Some(soft_state)
+    }
+    let hard_state = raw.raft.hard_state()
+    if !is_hard_state_equal(.Some(hard_state.clone()), .Some(raw.prev_hard_st.clone())) {
+        ready.hard_state = .Some(hard_state.clone())
+    }
+    if raw.raft.raft_log.has_next_unstable_snapshot() {
+        ready.snapshot = raw.raft.raft_log.next_unstable_snapshot()
+    }
+    if !raw.raft.read_states.is_empty() {
+        ready.read_states = raw.raft.read_states.clone()
+    }
+    ready.must_sync = must_sync(.Some(hard_state), .Some(raw.prev_hard_st.clone()), ready.entries.len())
+    if raw.async_storage_writes {
+        if need_storage_append_msg(raw.raft, ready) {
+            let message = new_storage_append_msg(raw.raft, ready)?
+            ready.messages.push(message)
+        }
+        if !ready.committed_entries.is_empty() {
+            ready.messages.push(new_storage_apply_msg(raw.raft.id, ready.committed_entries))
+        }
+    } else {
+        for message in raw.raft.msgs_after_append {
+            if (message.to_id ?? NONE) != raw.raft.id {
+                ready.messages.push(message.clone())
+            }
+        }
+    }
+    ready
+}
+
+priv fn accept_ready<S: Storage>(mut raw: RawNode<S>, ready: Ready) -> () fails { RawNodeError, LogError } {
+    if ready.soft_state is .Some(state) {
+        raw.prev_soft_st = state
+    }
+    if !is_empty_hard_state(ready.hard_state) {
+        raw.prev_hard_st = ready.hard_state.clone().unwrap_or(raft.raftpb.HardState {})
+    }
+    if !ready.read_states.is_empty() {
+        raw.raft.read_states = []
+    }
+    if !raw.async_storage_writes {
+        if !raw.steps_on_advance.is_empty() {
+            fail RawNodeError.ReadyAlreadyAccepted
+        }
+        let after_append = raw.raft.msgs_after_append.clone()
+        for message in move after_append {
+            if (message.to_id ?? NONE) == raw.raft.id {
+                raw.steps_on_advance.push(message)
+            }
+        }
+        if need_storage_append_resp_msg(raw.raft, ready) {
+            let message = new_storage_append_resp_msg(raw.raft, ready)?
+            raw.steps_on_advance.push(message)
+        }
+        if !ready.committed_entries.is_empty() {
+            raw.steps_on_advance.push(new_storage_apply_resp_msg(raw.raft.id, ready.committed_entries))
+        }
+    }
+    std.mem.take(mut raw.raft.msgs)
+    std.mem.take(mut raw.raft.msgs_after_append)
+    raw.raft.raft_log.accept_unstable()
+    if !ready.committed_entries.is_empty() {
+        let index = ready.committed_entries[ready.committed_entries.len() - 1].index ?? 0
+        let size = ents_size(ready.committed_entries)
+        let allow_unstable = !raw.async_storage_writes
+        raw.raft.raft_log.accept_applying(index, size, allow_unstable)?
+    }
+    trace_node_event(mut raw.raft, .Ready)?
+}
+
+pub fn RawNode.take_trace_events<S: Storage>(mut raw: RawNode<S>) -> Vec<TracingEvent> {
+    raw.raft.take_trace_events()
+}
+
+pub fn RawNode.ready<S: Storage>(mut raw: RawNode<S>) -> Ready fails { RawNodeError, LogError } {
+    let ready = raw.ready_without_accept()?
+    accept_ready(mut raw, ready)?
+    ready
+}
+
+pub fn RawNode.has_ready<S: Storage>(raw: RawNode<S>) -> bool fails { LogError } {
+    if !soft_state_equal(raw.raft.soft_state(), raw.prev_soft_st) {
+        return true
+    }
+    let hard_state = raw.raft.hard_state()
+    if !is_empty_hard_state(.Some(hard_state.clone())) && !is_hard_state_equal(.Some(hard_state), .Some(raw.prev_hard_st.clone())) {
+        return true
+    }
+    if raw.raft.raft_log.has_next_unstable_snapshot() {
+        return true
+    }
+    if !raw.raft.msgs.is_empty() || !raw.raft.msgs_after_append.is_empty() {
+        return true
+    }
+    let allow_unstable = !raw.async_storage_writes
+    if raw.raft.raft_log.has_next_unstable_entries()? || raw.raft.raft_log.has_next_committed_entries(allow_unstable) {
+        return true
+    }
+    !raw.raft.read_states.is_empty()
+}
+
+pub fn RawNode.advance<S: Storage>(mut raw: RawNode<S>, _ready: Ready) -> () fails { RawNodeError } {
+    if raw.async_storage_writes {
+        fail RawNodeError.AdvanceWithAsyncStorageWrites
+    }
+    let steps = std.mem.take(mut raw.steps_on_advance)
+    for message in move steps {
+        let _result: Option<StepOutcome> = try {
+            raw.raft.step(.Some(message))?
+        }
+    }
+}
+
+pub fn ready_canonical(ready: Ready) -> str {
+    let soft = match ready.soft_state {
+        .None => "none"
+        .Some(state) => "${state.lead}:${state_type_number(state.raft_state)}"
+    }
+    let hard = match ready.hard_state {
+        .None => "none"
+        .Some(state) => std.text.to_hex(raft.raftpb.HardState.encode(state))
+    }
+    let snapshot = match ready.snapshot {
+        .None => "none"
+        .Some(value) => std.text.to_hex(raft.raftpb.Snapshot.encode(value))
+    }
+    let entries = entries_canonical(ready.entries)
+    let committed = entries_canonical(ready.committed_entries)
+    let messages = messages_canonical(ready.messages)
+    let read_states = read_states_canonical(ready.read_states)
+    let must_sync = ready.must_sync
+    "soft=$soft hard=$hard entries=$entries committed=$committed messages=$messages snapshot=$snapshot read-states=$read_states must-sync=$must_sync"
+}
+
+pub fn memory_rawnode_canonical(raw: RawNode<MemoryStorage>) -> str {
+    let base = memory_raft_canonical(raw.raft)
+    let async = raw.async_storage_writes
+    let prev_lead = raw.prev_soft_st.lead
+    let prev_state = state_type_number(raw.prev_soft_st.raft_state)
+    let prev_hard = std.text.to_hex(raft.raftpb.HardState.encode(raw.prev_hard_st))
+    let steps = messages_canonical(raw.steps_on_advance)
+    "$base async=$async prev_soft=$prev_lead:$prev_state prev_hard=$prev_hard steps=$steps"
+}

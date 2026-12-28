@@ -1,0 +1,365 @@
+namespace raft
+
+@derive(Copy, Eq)
+pub enum LogError {
+    Compacted
+    Unavailable
+    SnapOutOfDate
+    SnapshotTemporarilyUnavailable
+    EntriesOutOfBounds { hi: u64, last: u64 }
+    SnapshotOutOfBounds { index: u64, last: u64 }
+    CompactOutOfBounds { index: u64, last: u64 }
+    MissingEntry { last: u64, append_at: u64 }
+    EmptyAppend
+    InvalidSlice { lo: u64, hi: u64 }
+    SliceOutOfBounds { lo: u64, hi: u64, first: u64, last: u64 }
+    ConflictWithCommitted { index: u64, committed: u64 }
+    AppendBeforeCommitted { after: u64, committed: u64 }
+    CommitOutOfBounds { target: u64, last: u64 }
+    AppliedOutOfBounds { index: u64, previous: u64, committed: u64 }
+    ApplyingOutOfBounds { index: u64, previous: u64, committed: u64 }
+    ApplyingSizeNotPositive { maximum: u64, current: u64, remaining: u64 }
+    EmptyScan { lo: u64, hi: u64 }
+    UnexpectedStorage
+    StorageIo { error: FileStorageError }
+}
+
+impl std.Show for LogError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .Compacted => out.push("requested index is unavailable due to compaction")
+            .Unavailable => out.push("requested entry at index is unavailable")
+            .SnapOutOfDate => out.push("requested index is older than the existing snapshot")
+            .SnapshotTemporarilyUnavailable => out.push("snapshot is temporarily unavailable")
+            .EntriesOutOfBounds { hi, last } => out.push("entries' hi($hi) is out of bound lastindex($last)")
+            .SnapshotOutOfBounds { index, last } => out.push("snapshot $index is out of bound lastindex($last)")
+            .CompactOutOfBounds { index, last } => out.push("compact $index is out of bound lastindex($last)")
+            .MissingEntry { last, append_at } => out.push("missing log entry [last: $last, append at: $append_at]")
+            .EmptyAppend => out.push("empty unstable append")
+            .InvalidSlice { lo, hi } => out.push("invalid slice $lo > $hi")
+            .SliceOutOfBounds { lo, hi, first, last } => out.push("slice[$lo,$hi) out of bound [$first,$last]")
+            .ConflictWithCommitted { index, committed } => out.push("entry $index conflict with committed entry [committed($committed)]")
+            .AppendBeforeCommitted { after, committed } => out.push("after($after) is out of range [committed($committed)]")
+            .CommitOutOfBounds { target, last } => out.push("tocommit($target) is out of range [lastIndex($last)]")
+            .AppliedOutOfBounds { index, previous, committed } => out.push("applied($index) is out of range [prevApplied($previous), committed($committed)]")
+            .ApplyingOutOfBounds { index, previous, committed } => out.push("applying($index) is out of range [prevApplying($previous), committed($committed)]")
+            .ApplyingSizeNotPositive { maximum, current, remaining } => out.push("applying entry size ($maximum-$current)=$remaining not positive")
+            .EmptyScan { lo, hi } => out.push("got 0 entries in [$lo, $hi)")
+            .UnexpectedStorage => out.push("unexpected storage error")
+            .StorageIo { error: io_error } => out.push("file storage error: $io_error")
+        }
+    }
+}
+
+pub trait Storage {
+    fn initial_state(mut storage: Self) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) fails { LogError }
+    fn entries(storage: Self, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError }
+    fn term(storage: Self, index: u64) -> u64 fails { LogError }
+    fn last_index(storage: Self) -> u64 fails { LogError }
+    fn first_index(storage: Self) -> u64 fails { LogError }
+    fn snapshot(mut storage: Self) -> raft.raftpb.Snapshot fails { LogError }
+}
+
+priv fn entry_index(entry: raft.raftpb.Entry) -> u64 {
+    entry.index ?? 0
+}
+
+priv fn entry_term(entry: raft.raftpb.Entry) -> u64 {
+    entry.term ?? 0
+}
+
+priv fn snapshot_index(snapshot: raft.raftpb.Snapshot) -> u64 {
+    if snapshot.metadata is .Some(metadata) {
+        metadata.index ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn snapshot_term(snapshot: raft.raftpb.Snapshot) -> u64 {
+    if snapshot.metadata is .Some(metadata) {
+        metadata.term ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn snapshot_conf_state(snapshot: raft.raftpb.Snapshot) -> raft.raftpb.ConfState {
+    let normalized = raft.raftpb.ensure_snapshot(.Some(snapshot.clone()))
+    if normalized.metadata is .Some(metadata) {
+        if metadata.conf_state is .Some(state) {
+            return raft.raftpb.ensure_conf_state(.Some(state.clone()))
+        }
+    }
+    raft.raftpb.ensure_conf_state(.None)
+}
+
+pub fn entry_encoding_size(entry: raft.raftpb.Entry) -> u64 {
+    raft.raftpb.Entry.encode(entry).len()
+}
+
+pub fn ents_size(entries: Vec<raft.raftpb.Entry>) -> u64 {
+    let size: u64 = 0
+    for entry in entries {
+        size = size.wrapping_add(entry_encoding_size(entry))
+    }
+    size
+}
+
+pub fn limit_size(entries: Vec<raft.raftpb.Entry>, max_size: u64) -> Vec<raft.raftpb.Entry> {
+    if entries.is_empty() {
+        return []
+    }
+    let size = entry_encoding_size(entries[0])
+    let limit: u64 = 1
+    while limit < entries.len() {
+        size = size.wrapping_add(entry_encoding_size(entries[limit]))
+        if size > max_size {
+            return entries.slice(0, limit)
+        }
+        limit += 1
+    }
+    entries.slice(0, entries.len())
+}
+
+pub struct MemoryStorage {
+    priv hard_state: Option<raft.raftpb.HardState> = .None
+    priv snapshot: raft.raftpb.Snapshot = raft.raftpb.ensure_snapshot(.None)
+    priv ents: Vec<raft.raftpb.Entry> = [raft.raftpb.Entry {}]
+}
+
+pub fn MemoryStorage.new() -> MemoryStorage {
+    MemoryStorage {}
+}
+
+pub fn MemoryStorage.initial_state(mut storage: MemoryStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) {
+    let metadata = if storage.snapshot.metadata is .Some(value) {
+        value.clone()
+    } else {
+        raft.raftpb.SnapshotMetadata {}
+    }
+    if metadata.conf_state is .Some(state) {
+        metadata.conf_state = .Some(raft.raftpb.ensure_conf_state(.Some(state.clone())))
+        storage.snapshot.metadata = .Some(metadata)
+    }
+    (storage.hard_state.clone(), snapshot_conf_state(storage.snapshot))
+}
+
+pub fn MemoryStorage.set_hard_state(mut storage: MemoryStorage, state: Option<raft.raftpb.HardState>) {
+    storage.hard_state = state.clone()
+}
+
+pub fn MemoryStorage.last_index(storage: MemoryStorage) -> u64 {
+    entry_index(storage.ents[0]).wrapping_add(storage.ents.len()).wrapping_sub(1)
+}
+
+pub fn MemoryStorage.first_index(storage: MemoryStorage) -> u64 {
+    entry_index(storage.ents[0]).wrapping_add(1)
+}
+
+pub fn MemoryStorage.term(storage: MemoryStorage, index: u64) -> u64 fails { LogError } {
+    let offset = entry_index(storage.ents[0])
+    if index < offset {
+        fail .Compacted
+    }
+    let relative = index.wrapping_sub(offset)
+    if relative >= storage.ents.len() {
+        fail .Unavailable
+    }
+    entry_term(storage.ents[relative])
+}
+
+pub fn MemoryStorage.entries(storage: MemoryStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    let offset = entry_index(storage.ents[0])
+    if lo <= offset {
+        fail .Compacted
+    }
+    let last = storage.last_index()
+    if hi > last.wrapping_add(1) {
+        fail .EntriesOutOfBounds { hi, last }
+    }
+    if storage.ents.len() == 1 {
+        fail .Unavailable
+    }
+    if lo > hi {
+        fail .InvalidSlice { lo, hi }
+    }
+    let entries = storage.ents.slice(lo.wrapping_sub(offset), hi.wrapping_sub(offset))
+    limit_size(entries, max_size)
+}
+
+pub fn MemoryStorage.snapshot(mut storage: MemoryStorage) -> raft.raftpb.Snapshot {
+    let normalized = raft.raftpb.ensure_snapshot(.Some(storage.snapshot.clone()))
+    storage.snapshot = normalized.clone()
+    normalized
+}
+
+pub fn MemoryStorage.stored_entries(storage: MemoryStorage) -> Vec<raft.raftpb.Entry> {
+    storage.ents.slice(0, storage.ents.len())
+}
+
+pub fn MemoryStorage.apply_snapshot(mut storage: MemoryStorage, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+    let normalized = raft.raftpb.ensure_snapshot(.Some(snapshot.clone()))
+    let storage_index = snapshot_index(storage.snapshot)
+    let snapshot_index = snapshot_index(normalized)
+    if storage_index != 0 && storage_index >= snapshot_index {
+        fail .SnapOutOfDate
+    }
+    let term = snapshot_term(normalized)
+    storage.snapshot = normalized
+    storage.ents = [raft.raftpb.Entry { term: .Some(term), index: .Some(snapshot_index) }]
+}
+
+pub fn MemoryStorage.create_snapshot(mut storage: MemoryStorage, index: u64, conf_state: Option<raft.raftpb.ConfState>, data: Option<Vec<u8>>) -> raft.raftpb.Snapshot fails { LogError } {
+    if index <= snapshot_index(storage.snapshot) {
+        fail .SnapOutOfDate
+    }
+    let offset = entry_index(storage.ents[0])
+    let last = storage.last_index()
+    if index > last {
+        fail .SnapshotOutOfBounds { index, last }
+    }
+    let normalized = raft.raftpb.ensure_snapshot(.Some(storage.snapshot.clone()))
+    let metadata = if normalized.metadata is .Some(value) {
+        value.clone()
+    } else {
+        raft.raftpb.SnapshotMetadata {}
+    }
+    metadata.index = .Some(index)
+    metadata.term = .Some(entry_term(storage.ents[index.wrapping_sub(offset)]))
+    if conf_state is .Some(state) {
+        metadata.conf_state = .Some(state.clone())
+    }
+    normalized.metadata = .Some(metadata)
+    normalized.data = data.clone()
+    storage.snapshot = normalized.clone()
+    normalized
+}
+
+pub fn MemoryStorage.compact(mut storage: MemoryStorage, compact_index: u64) -> () fails { LogError } {
+    let offset = entry_index(storage.ents[0])
+    if compact_index <= offset {
+        fail .Compacted
+    }
+    let last = storage.last_index()
+    if compact_index > last {
+        fail .CompactOutOfBounds { index: compact_index, last }
+    }
+    let relative = compact_index.wrapping_sub(offset)
+    let dummy = raft.raftpb.Entry {
+        index: .Some(entry_index(storage.ents[relative])),
+        term: .Some(entry_term(storage.ents[relative])),
+    }
+    let entries: Vec<raft.raftpb.Entry> = [dummy]
+    for entry in storage.ents.slice(relative + 1, storage.ents.len()) {
+        entries.push(entry.clone())
+    }
+    storage.ents = entries
+}
+
+pub fn MemoryStorage.append(mut storage: MemoryStorage, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+    if entries.is_empty() {
+        return
+    }
+    let first = storage.first_index()
+    let last = entry_index(entries[0]).wrapping_add(entries.len()).wrapping_sub(1)
+    if last < first {
+        return
+    }
+    let first_entry = entry_index(entries[0])
+    let incoming = if first > first_entry {
+        entries.slice(first.wrapping_sub(first_entry), entries.len())
+    } else {
+        entries.slice(0, entries.len())
+    }
+    let offset = entry_index(incoming[0]).wrapping_sub(entry_index(storage.ents[0]))
+    if storage.ents.len() > offset {
+        let replaced = storage.ents.slice(0, offset)
+        for entry in incoming {
+            replaced.push(entry.clone())
+        }
+        storage.ents = replaced
+    } else if storage.ents.len() == offset {
+        for entry in incoming {
+            storage.ents.push(entry.clone())
+        }
+    } else {
+        fail .MissingEntry { last: storage.last_index(), append_at: entry_index(incoming[0]) }
+    }
+}
+
+impl Storage for MemoryStorage {
+    fn initial_state(mut storage: MemoryStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) fails { LogError } {
+        MemoryStorage.initial_state(mut storage)
+    }
+
+    fn entries(storage: MemoryStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+        MemoryStorage.entries(storage, lo, hi, max_size)?
+    }
+
+    fn term(storage: MemoryStorage, index: u64) -> u64 fails { LogError } {
+        MemoryStorage.term(storage, index)?
+    }
+
+    fn last_index(storage: MemoryStorage) -> u64 fails { LogError } {
+        MemoryStorage.last_index(storage)
+    }
+
+    fn first_index(storage: MemoryStorage) -> u64 fails { LogError } {
+        MemoryStorage.first_index(storage)
+    }
+
+    fn snapshot(mut storage: MemoryStorage) -> raft.raftpb.Snapshot fails { LogError } {
+        MemoryStorage.snapshot(mut storage)
+    }
+}
+
+pub fn entries_canonical(entries: Vec<raft.raftpb.Entry>) -> str {
+    let out = "["
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let encoded = raft.raftpb.Entry.encode(entries[i])
+        let hex = std.text.to_hex(encoded)
+        out.push(hex)
+    }
+    out.push("]")
+    out
+}
+
+pub fn memory_storage_canonical(storage: MemoryStorage) -> str {
+    let hard_state = if storage.hard_state is .Some(state) {
+        std.text.to_hex(raft.raftpb.HardState.encode(state))
+    } else {
+        "None"
+    }
+    let snapshot = std.text.to_hex(raft.raftpb.Snapshot.encode(storage.snapshot))
+    let entries = entries_canonical(storage.ents)
+    "hard_state=$hard_state snapshot=$snapshot ents=$entries"
+}
+
+pub fn log_error_name(error: LogError) -> str {
+    match error {
+        .Compacted => "Compacted"
+        .Unavailable => "Unavailable"
+        .SnapOutOfDate => "SnapOutOfDate"
+        .SnapshotTemporarilyUnavailable => "SnapshotTemporarilyUnavailable"
+        .EntriesOutOfBounds { .. } => "EntriesOutOfBounds"
+        .SnapshotOutOfBounds { .. } => "SnapshotOutOfBounds"
+        .CompactOutOfBounds { .. } => "CompactOutOfBounds"
+        .MissingEntry { .. } => "MissingEntry"
+        .EmptyAppend => "EmptyAppend"
+        .InvalidSlice { .. } => "InvalidSlice"
+        .SliceOutOfBounds { .. } => "SliceOutOfBounds"
+        .ConflictWithCommitted { .. } => "ConflictWithCommitted"
+        .AppendBeforeCommitted { .. } => "AppendBeforeCommitted"
+        .CommitOutOfBounds { .. } => "CommitOutOfBounds"
+        .AppliedOutOfBounds { .. } => "AppliedOutOfBounds"
+        .ApplyingOutOfBounds { .. } => "ApplyingOutOfBounds"
+        .ApplyingSizeNotPositive { .. } => "ApplyingSizeNotPositive"
+        .EmptyScan { .. } => "EmptyScan"
+        .UnexpectedStorage => "UnexpectedStorage"
+        .StorageIo { .. } => "StorageIo"
+    }
+}

@@ -1,0 +1,9 @@
+namespace spikes.dyn_refusal
+
+pub trait Shape {
+    fn area(x: Self) -> u64
+}
+
+pub fn area(s: dyn Shape) -> u64 {
+    0
+}

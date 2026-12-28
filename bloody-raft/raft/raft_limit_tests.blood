@@ -1,0 +1,181 @@
+namespace raft
+
+test "M6 core progress leader advances after self acknowledgements" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        node.trk.progress.insert(2, progress)
+    }
+    for _ in 0..5 {
+        let _ = node.step(.Some(proposal_message(std.bytes.of_str("foo"))))?
+    }
+    let self_progress = node.trk.progress.get_view(1) ?? fail RaftError.Message { message: "missing progress" }
+    assert self_progress.r#match == 0
+    let entries = node.raft_log.next_unstable_entries()?
+    assert entries.len() == 6
+    assert (entries[0].data ?? []).is_empty()
+    assert entries[5].data == .Some(std.bytes.of_str("foo"))
+    advance_test_messages(mut node)?
+    let self_progress = node.trk.progress.get_view(1) ?? fail RaftError.Message { message: "missing progress" }
+    assert self_progress.r#match == 6
+    assert self_progress.next == 7
+}
+
+test "M6 core progress resumes by heartbeat response" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.msg_app_flow_paused = true
+        node.trk.progress.insert(2, progress)
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+    }))?
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.msg_app_flow_paused
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        assert !progress.msg_app_flow_paused
+        progress.msg_app_flow_paused = true
+        node.trk.progress.insert(2, progress)
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgHeartbeatResp),
+    }))?
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert !progress.msg_app_flow_paused
+}
+
+test "M6 core progress paused coalesces probe append" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    for _ in 0..3 {
+        let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+    }
+    assert read_test_messages(mut node)?.len() == 1
+}
+
+priv fn progress_bytes(byte: u8, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..count {
+        bytes.push(byte)
+    }
+    bytes
+}
+
+priv fn progress_ack_and_verify(mut node: Raft<MemoryStorage>, index: u64, expected_entries: Vec<u64>) -> u64 fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgAppResp), index: .Some(index),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == expected_entries.len()
+    for message_index in 0..messages.len() {
+        assert messages[message_index].message_type is .Some(.MsgApp)
+        assert messages[message_index].entries.len() == expected_entries[message_index]
+    }
+    let entries = messages[messages.len() - 1].entries.clone()
+    if entries.is_empty() {
+        index
+    } else {
+        entries[entries.len() - 1].index ?? index
+    }
+}
+
+test "M6 core progress flow control honors message and byte limits" {
+    let config = test_config(1, storage_with_peers([1, 2])?)
+    config.max_inflight_msgs = 3
+    config.max_size_per_msg = 2048
+    config.max_inflight_bytes = 9000
+    let node = Raft.new(config)?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = read_test_messages(mut node)?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_probe()
+        node.trk.progress.insert(2, progress)
+    }
+    let blob = progress_bytes(97, 1000)
+    let large = progress_bytes(98, 5000)
+    for index in 0..22 {
+        if index >= 10 && index < 16 {
+            let _ = node.step(.Some(proposal_message(large)))?
+        } else {
+            let _ = node.step(.Some(proposal_message(blob)))?
+        }
+    }
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert messages[0].message_type is .Some(.MsgApp)
+    assert messages[0].entries.len() == 2
+    assert (messages[0].entries[0].data ?? []).is_empty()
+    assert (messages[0].entries[1].data ?? []).len() == 1000
+    let first = messages[0].entries[1].index ?? 0
+    let index = progress_ack_and_verify(mut node, first, [2, 2, 2])?
+    let index = progress_ack_and_verify(mut node, index, [2, 1, 1])?
+    let index = progress_ack_and_verify(mut node, index, [1, 1])?
+    let index = progress_ack_and_verify(mut node, index, [1, 1])?
+    let index = progress_ack_and_verify(mut node, index, [1, 2, 2])?
+    let _ = progress_ack_and_verify(mut node, index, [2])?
+}
+
+priv fn limit_dropped(mut node: Raft<MemoryStorage>, message: raft.raftpb.Message) -> bool fails { LogError, RaftError, raft.tracker.TrackerError } {
+    try {
+        let _ = node.step(.Some(message.clone()))?
+        false
+    } catch {
+        RaftError.ProposalDropped => true
+        failure => fail failure
+    }
+}
+
+test "M6 core uncommitted entry limit" {
+    let max_entries = 1024
+    let test_entry = raft.raftpb.Entry { data: .Some(std.bytes.of_str("testdata")) }
+    let max_entry_size = max_entries * payload_size(test_entry)
+    assert payload_size(raft.raftpb.Entry {}) == 0
+    let config = test_config(1, storage_with_peers([1, 2, 3])?)
+    config.max_uncommitted_entries_size = max_entry_size
+    config.max_inflight_msgs = 2048
+    let node = Raft.new(config)?
+    node.become_candidate()?
+    node.become_leader()?
+    assert node.uncommitted_size == 0
+    for id in [2u64, 3] {
+        if node.trk.progress.get_cloned(id) is .Some(progress) {
+            progress.become_replicate()
+            node.trk.progress.insert(id, progress)
+        }
+    }
+    node.uncommitted_size = 0
+    let proposal = proposal_message(std.bytes.of_str("testdata"))
+    let proposal_entries: Vec<raft.raftpb.Entry> = []
+    for _ in 0..max_entries {
+        let _ = node.step(.Some(proposal.clone()))?
+        proposal_entries.push(test_entry.clone())
+    }
+    assert limit_dropped(mut node, proposal)?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == max_entries * 2
+    reduce_uncommitted_size(mut node, payloads_size(proposal_entries))
+    assert node.uncommitted_size == 0
+
+    let large_entries: Vec<raft.raftpb.Entry> = []
+    for _ in 0..2 * max_entries {
+        large_entries.push(test_entry.clone())
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp), entries: large_entries.clone(),
+    }))?
+    assert limit_dropped(mut node, proposal)?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp), entries: [raft.raftpb.Entry {}],
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 4
+    reduce_uncommitted_size(mut node, payloads_size(large_entries))
+    assert node.uncommitted_size == 0
+}

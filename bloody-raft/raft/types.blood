@@ -1,0 +1,95 @@
+namespace raft
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct EntryId {
+    pub term: u64 = 0
+    pub index: u64 = 0
+}
+
+impl std.Show for EntryId {
+    fn show(value: Self, mut out: str) {
+        let term = value.term
+        let index = value.index
+        out.push("{term:$term index:$index}")
+    }
+}
+
+@derive(Eq)
+pub struct LogSlice {
+    pub term: u64 = 0
+    pub prev: EntryId = EntryId {}
+    pub entries: Vec<raft.raftpb.Entry> = []
+}
+
+@derive(Copy, Eq)
+pub enum LogSliceError {
+    NotConsistent { leader_term: u64, previous: EntryId, entry: EntryId }
+    NewerTerm { leader_term: u64, entry: EntryId }
+}
+
+impl std.Show for LogSliceError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .NotConsistent { leader_term, previous, entry } => out.push(
+                "leader term $leader_term: entries $previous and $entry not consistent",
+            ),
+            .NewerTerm { leader_term, entry } => out.push(
+                "leader term $leader_term: entry $entry has a newer term",
+            ),
+        }
+    }
+}
+
+pub fn pb_entry_id(entry: raft.raftpb.Entry) -> EntryId {
+    EntryId { term: entry.term ?? 0, index: entry.index ?? 0 }
+}
+
+pub fn log_slice_last_index(slice: LogSlice) -> u64 {
+    slice.prev.index.wrapping_add(slice.entries.len())
+}
+
+pub fn log_slice_last_entry_id(slice: LogSlice) -> EntryId {
+    if slice.entries.is_empty() {
+        slice.prev
+    } else {
+        pb_entry_id(slice.entries[slice.entries.len() - 1])
+    }
+}
+
+pub fn log_slice_valid(slice: LogSlice) fails { LogSliceError } {
+    let previous = slice.prev
+    for i in 0..slice.entries.len() {
+        let id = pb_entry_id(slice.entries[i])
+        if id.term < previous.term || id.index != previous.index.wrapping_add(1) {
+            fail .NotConsistent { leader_term: slice.term, previous, entry: id }
+        }
+        previous = id
+    }
+    if slice.term < previous.term {
+        fail .NewerTerm { leader_term: slice.term, entry: previous }
+    }
+}
+
+priv fn soft_state_equal(state: SoftState, other: SoftState) -> bool {
+    state.lead == other.lead && state.raft_state == other.raft_state
+}
+
+pub fn is_hard_state_equal(left: Option<raft.raftpb.HardState>, right: Option<raft.raftpb.HardState>) -> bool {
+    let left_value = left.clone().unwrap_or(raft.raftpb.HardState {})
+    let right_value = right.clone().unwrap_or(raft.raftpb.HardState {})
+    (left_value.term ?? 0) == (right_value.term ?? 0) && (left_value.vote ?? 0) == (right_value.vote ?? 0) && (left_value.commit ?? 0) == (right_value.commit ?? 0)
+}
+
+pub fn is_empty_hard_state(state: Option<raft.raftpb.HardState>) -> bool {
+    is_hard_state_equal(state, .Some(raft.raftpb.HardState {}))
+}
+
+pub fn is_empty_snap(snapshot: Option<raft.raftpb.Snapshot>) -> bool {
+    match snapshot {
+        .None => true
+        .Some(value) => match value.metadata {
+            .None => true
+            .Some(metadata) => (metadata.index ?? 0) == 0
+        }
+    }
+}

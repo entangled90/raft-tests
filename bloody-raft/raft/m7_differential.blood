@@ -1,0 +1,379 @@
+namespace raft.m7_oracle
+
+@derive(Eq)
+pub enum M7DifferentialError {
+    InvalidHeader { line: str }
+    MalformedOperation { line: str }
+    MissingReady { name: str }
+    MissingMessage { name: str }
+    Message { message: str }
+}
+
+impl std.Show for M7DifferentialError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .InvalidHeader { line } => out.push("invalid scenario header: $line"),
+            .MalformedOperation { line } => out.push("malformed operation: $line"),
+            .MissingReady { name } => out.push("missing Ready $name"),
+            .MissingMessage { name } => out.push("missing message $name"),
+            .Message { message } => out.push(message),
+        }
+    }
+}
+
+priv struct OperationResult {
+    detail: str = ""
+    error: Option<str> = .None
+}
+
+priv fn operation_success(detail: str) -> OperationResult {
+    OperationResult { detail: detail.clone(), error: .None }
+}
+
+priv fn operation_error(message: str) -> OperationResult {
+    OperationResult { detail: "", error: .Some(message.clone()) }
+}
+
+priv fn argument(parts: Vec<str>, index: u64, line: str) -> str fails { M7DifferentialError } {
+    parts.get_cloned(index) ?? fail .MalformedOperation { line: line.clone() }
+}
+
+priv fn number(raw: str, line: str) -> u64 fails { M7DifferentialError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail .MalformedOperation { line: line.clone() }
+    }
+}
+
+priv fn boolean(raw: str, line: str) -> bool fails { M7DifferentialError } {
+    match raw {
+        "true" => true
+        "false" => false
+        _ => fail .MalformedOperation { line: line.clone() }
+    }
+}
+
+priv fn header_value(line: str, prefix: str) -> str fails { M7DifferentialError } {
+    if !line.starts_with(prefix) {
+        fail .InvalidHeader { line: line.clone() }
+    }
+    line[prefix.len()..line.len()].clone()
+}
+
+priv fn message_type(name: str) -> Option<raft.raftpb.MessageType> {
+    match name {
+        "MsgHup" => .Some(.MsgHup)
+        "MsgBeat" => .Some(.MsgBeat)
+        "MsgProp" => .Some(.MsgProp)
+        "MsgApp" => .Some(.MsgApp)
+        "MsgAppResp" => .Some(.MsgAppResp)
+        "MsgVote" => .Some(.MsgVote)
+        "MsgVoteResp" => .Some(.MsgVoteResp)
+        "MsgSnap" => .Some(.MsgSnap)
+        "MsgHeartbeat" => .Some(.MsgHeartbeat)
+        "MsgHeartbeatResp" => .Some(.MsgHeartbeatResp)
+        "MsgUnreachable" => .Some(.MsgUnreachable)
+        "MsgSnapStatus" => .Some(.MsgSnapStatus)
+        "MsgCheckQuorum" => .Some(.MsgCheckQuorum)
+        "MsgTransferLeader" => .Some(.MsgTransferLeader)
+        "MsgTimeoutNow" => .Some(.MsgTimeoutNow)
+        "MsgReadIndex" => .Some(.MsgReadIndex)
+        "MsgReadIndexResp" => .Some(.MsgReadIndexResp)
+        "MsgPreVote" => .Some(.MsgPreVote)
+        "MsgPreVoteResp" => .Some(.MsgPreVoteResp)
+        "MsgStorageAppend" => .Some(.MsgStorageAppend)
+        "MsgStorageAppendResp" => .Some(.MsgStorageAppendResp)
+        "MsgStorageApply" => .Some(.MsgStorageApply)
+        "MsgStorageApplyResp" => .Some(.MsgStorageApplyResp)
+        "MsgForgetLeader" => .Some(.MsgForgetLeader)
+        _ => .None
+    }
+}
+
+priv fn step_result(mut raw: raft.RawNode<raft.MemoryStorage>, move message: raft.raftpb.Message) -> OperationResult fails { raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError } {
+    try {
+        let _ = raw.step(message)?
+        operation_success("")
+    } catch {
+        raft.RawNodeError.StepLocalMessage => operation_error("raft: cannot step raft local message"),
+        raft.RawNodeError.StepPeerNotFound => operation_error("raft: cannot step as peer not found"),
+        raft.LogError.AppliedOutOfBounds { index, previous, committed } => operation_error("applied($index) is out of range [prevApplied($previous), committed($committed)]"),
+        failure => fail failure
+    }
+}
+
+priv fn ready_result(mut raw: raft.RawNode<raft.MemoryStorage>, mut readies: Map<str, raft.Ready>, name: str) -> OperationResult fails { raft.RawNodeError, raft.LogError } {
+    try {
+        let ready = raw.ready()?
+        let canonical = raft.ready_canonical(ready)
+        readies.insert(name.clone(), ready)
+        operation_success("ready=$canonical")
+    } catch {
+        raft.RawNodeError.ReadyAlreadyAccepted => operation_error("two accepted Ready structs without call to Advance"),
+        failure => fail failure
+    }
+}
+
+priv fn advance_result(mut raw: raft.RawNode<raft.MemoryStorage>, ready: raft.Ready) -> OperationResult fails { raft.RawNodeError } {
+    try {
+        raw.advance(ready)?
+        operation_success("")
+    } catch {
+        raft.RawNodeError.AdvanceWithAsyncStorageWrites => operation_error("Advance must not be called when using AsyncStorageWrites"),
+        failure => fail failure
+    }
+}
+
+priv fn propose_result(mut raw: raft.RawNode<raft.MemoryStorage>, move data: Vec<u8>) -> OperationResult fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError } {
+    try {
+        let _ = raw.propose(move data)?
+        operation_success("")
+    } catch {
+        raft.RaftError.ProposalDropped => operation_error("raft proposal dropped"),
+        failure => fail failure
+    }
+}
+
+priv fn propose_conf_result(mut raw: raft.RawNode<raft.MemoryStorage>, move change: raft.raftpb.ConfChangeI) -> OperationResult fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError } {
+    try {
+        let _ = raw.propose_conf_change(.Some(move change))?
+        operation_success("")
+    } catch {
+        raft.RaftError.ProposalDropped => operation_error("raft proposal dropped"),
+        failure => fail failure
+    }
+}
+
+priv fn persist_ready(mut raw: raft.RawNode<raft.MemoryStorage>, ready: raft.Ready) -> () fails { raft.LogError } {
+    if !raft.is_empty_hard_state(ready.hard_state) {
+        raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+    }
+    if !raft.is_empty_snap(ready.snapshot) {
+        raw.raft.raft_log.storage.apply_snapshot(ready.snapshot.clone().unwrap_or(raft.raftpb.Snapshot {}))?
+    } else {
+        raw.raft.raft_log.storage.append(ready.entries)?
+    }
+}
+
+priv fn persist_message(mut raw: raft.RawNode<raft.MemoryStorage>, message: raft.raftpb.Message) -> () fails { raft.LogError } {
+    let state = raft.raftpb.HardState { term: message.term, vote: message.vote, commit: message.commit }
+    if !raft.is_empty_hard_state(.Some(state.clone())) {
+        raw.raft.raft_log.storage.set_hard_state(.Some(state))
+    }
+    if !raft.is_empty_snap(message.snapshot) {
+        raw.raft.raft_log.storage.apply_snapshot(message.snapshot.clone().unwrap_or(raft.raftpb.Snapshot {}))?
+    } else {
+        raw.raft.raft_log.storage.append(message.entries)?
+    }
+}
+
+priv fn apply_entries(mut raw: raft.RawNode<raft.MemoryStorage>, entries: Vec<raft.raftpb.Entry>) -> Vec<raft.raftpb.ConfState> fails { raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    let states: Vec<raft.raftpb.ConfState> = []
+    for entry in entries {
+        match entry.entry_type ?? .EntryNormal {
+            .EntryConfChange => {
+                let change = raft.raftpb.ConfChange.decode(entry.data.clone() ?? [], proto.Options.standard())?
+                states.push(raw.apply_conf_change(.V1(change))?)
+            }
+            .EntryConfChangeV2 => {
+                let change = raft.raftpb.ConfChangeV2.decode(entry.data.clone() ?? [], proto.Options.standard())?
+                states.push(raw.apply_conf_change(.V2(change))?)
+            }
+            _ => ()
+        }
+    }
+    states
+}
+
+priv fn conf_states_detail(states: Vec<raft.raftpb.ConfState>) -> str {
+    if states.is_empty() {
+        return ""
+    }
+    let out = "conf-states=["
+    for i in 0..states.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(std.text.to_hex(raft.raftpb.ConfState.encode(states[i])))
+    }
+    out.push("]")
+    out
+}
+
+priv fn execute_operation(mut raw: raft.RawNode<raft.MemoryStorage>, line: str, mut readies: Map<str, raft.Ready>, mut messages: Map<str, raft.raftpb.Message>) -> OperationResult fails { M7DifferentialError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, proto.Error } {
+    let parts = line.split(" ")
+    let command = argument(parts, 0, line)?
+    if command == "tick" {
+        let _ = raw.tick()?
+        operation_success("")
+    } else if command == "campaign" {
+        let _ = raw.campaign()?
+        operation_success("")
+    } else if command == "propose" {
+        let data = argument(parts, 1, line)?
+        propose_result(mut raw, std.bytes.of_str(data))?
+    } else if command == "confchange" {
+        let version = argument(parts, 1, line)?
+        let transition_name = argument(parts, 2, line)?
+        let changes_text = argument(parts, 3, line)?.replace(",", " ")
+        let transition = match transition_name {
+            "auto" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionAuto
+            "implicit" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionJointImplicit
+            "explicit" => raft.raftpb.ConfChangeTransition.ConfChangeTransitionJointExplicit
+            _ => fail .MalformedOperation { line: line.clone() },
+        }
+        let changes = raft.raftpb.conf_changes_from_string(changes_text)?
+        let change = if version == "v1" {
+            if changes.len() != 1 || transition != .ConfChangeTransitionAuto {
+                fail .MalformedOperation { line: line.clone() }
+            }
+            raft.raftpb.ConfChangeI.V1(raft.raftpb.ConfChange {
+                change_type: changes[0].change_type,
+                node_id: changes[0].node_id,
+            })
+        } else if version == "v2" {
+            raft.raftpb.ConfChangeI.V2(raft.raftpb.ConfChangeV2 {
+                transition: .Some(transition),
+                changes,
+            })
+        } else {
+            fail .MalformedOperation { line: line.clone() }
+        }
+        propose_conf_result(mut raw, change)?
+    } else if command == "step" {
+        let type_name = argument(parts, 1, line)?
+        let message_type = message_type(type_name) ?? fail .MalformedOperation { line: line.clone() }
+        let from = number(argument(parts, 2, line)?, line)?
+        let term = number(argument(parts, 3, line)?, line)?
+        let log_term = number(argument(parts, 4, line)?, line)?
+        let index = number(argument(parts, 5, line)?, line)?
+        let commit = number(argument(parts, 6, line)?, line)?
+        let id = raw.raft.id
+        step_result(mut raw, raft.raftpb.Message {
+            message_type: .Some(message_type),
+            from_id: .Some(from),
+            to_id: .Some(id),
+            term: .Some(term),
+            log_term: .Some(log_term),
+            index: .Some(index),
+            commit: .Some(commit),
+        })?
+    } else if command == "ready" {
+        let name = argument(parts, 1, line)?
+        ready_result(mut raw, mut readies, name)?
+    } else if command == "advance" {
+        let name = argument(parts, 1, line)?
+        if name == "-" {
+            advance_result(mut raw, raft.Ready {})?
+        } else {
+            let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+            advance_result(mut raw, ready)?
+        }
+    } else if command == "persist" {
+        let name = argument(parts, 1, line)?
+        let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+        persist_ready(mut raw, ready)?
+        operation_success("")
+    } else if command == "apply" {
+        let name = argument(parts, 1, line)?
+        let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+        let states = apply_entries(mut raw, ready.committed_entries)?
+        operation_success(conf_states_detail(states))
+    } else if command == "persist-message" {
+        let name = argument(parts, 1, line)?
+        let index = number(argument(parts, 2, line)?, line)?
+        let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+        let message = ready.messages.get_cloned(index) ?? fail M7DifferentialError.Message { message: "missing Ready message $index" }
+        persist_message(mut raw, message)?
+        operation_success("")
+    } else if command == "apply-message" {
+        let name = argument(parts, 1, line)?
+        let index = number(argument(parts, 2, line)?, line)?
+        let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+        let message = ready.messages.get_cloned(index) ?? fail M7DifferentialError.Message { message: "missing Ready message $index" }
+        let states = apply_entries(mut raw, message.entries)?
+        operation_success(conf_states_detail(states))
+    } else if command == "step-response" {
+        let name = argument(parts, 1, line)?
+        let message_index = number(argument(parts, 2, line)?, line)?
+        let response_index = number(argument(parts, 3, line)?, line)?
+        let save_name = argument(parts, 4, line)?
+        let ready = readies.get_cloned(name) ?? fail .MissingReady { name: name.clone() }
+        let message = ready.messages.get_cloned(message_index) ?? fail M7DifferentialError.Message { message: "missing Ready message $message_index" }
+        let response = message.responses.get_cloned(response_index) ?? fail M7DifferentialError.Message { message: "missing Ready response $response_index" }
+        if save_name != "-" {
+            messages.insert(save_name.clone(), response.clone())
+        }
+        step_result(mut raw, response)?
+    } else if command == "step-saved" {
+        let name = argument(parts, 1, line)?
+        let message = messages.get_cloned(name) ?? fail .MissingMessage { name: name.clone() }
+        step_result(mut raw, message)?
+    } else if command == "step-apply" {
+        let entry_term = number(argument(parts, 1, line)?, line)?
+        let entry_index = number(argument(parts, 2, line)?, line)?
+        let id = raw.raft.id
+        step_result(mut raw, raft.raftpb.Message {
+            message_type: .Some(.MsgStorageApplyResp),
+            from_id: .Some(raft.LOCAL_APPLY_THREAD),
+            to_id: .Some(id),
+            term: .Some(0),
+            entries: [raft.raftpb.Entry { term: .Some(entry_term), index: .Some(entry_index) }],
+        })?
+    } else {
+        fail .MalformedOperation { line: line.clone() }
+    }
+}
+
+priv fn emit_result(mut out: str, ordinal: u64, line: str, result: OperationResult, raw: raft.RawNode<raft.MemoryStorage>) {
+    out.push("op=$ordinal operation=$line\n")
+    if !result.detail.is_empty() {
+        out.push("detail=${result.detail}\n")
+    }
+    if result.error is .Some(error) {
+        out.push("error=$error\n")
+    }
+    let state = raft.memory_rawnode_canonical(raw)
+    out.push("$state\n")
+}
+
+pub fn differential_scenario(text: str) -> str fails { M7DifferentialError, raft.RawNodeError, raft.RaftError, raft.LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfChangeError, raft.raftpb.ConfStateError, proto.Error } {
+    let lines = text.lines()
+    if lines.len() < 5 {
+        fail .InvalidHeader { line: "scenario requires five header lines" }
+    }
+    if lines[0] != "schema=bloody-raft-m7-differential-v1" {
+        fail .InvalidHeader { line: lines[0].clone() }
+    }
+    let scenario = header_value(lines[1], "scenario=")?
+    let seed = number(header_value(lines[2], "seed=")?, lines[2])?
+    let peers_text = header_value(lines[3], "peers=")?
+    let asynchronous = boolean(header_value(lines[4], "async=")?, lines[4])?
+    let peers: Vec<u64> = []
+    for peer in peers_text.split(",") {
+        peers.push(number(peer, lines[3])?)
+    }
+    if peers.is_empty() {
+        fail .InvalidHeader { line: lines[3].clone() }
+    }
+    let config = config_with_peers(peers)?
+    config.async_storage_writes = asynchronous
+    config.random_seed = seed
+    let raw = raft.RawNode.new(config)?
+    let out = "schema=bloody-raft-m7-differential-v1\nscenario=$scenario\nseed=$seed\npeers=$peers_text\nasync=$asynchronous\n"
+    emit_result(mut out, 0, "new", operation_success(""), raw)
+    let readies: Map<str, raft.Ready> = Map.new()
+    let messages: Map<str, raft.raftpb.Message> = Map.new()
+    let ordinal: u64 = 0
+    for i in 5..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        ordinal += 1
+        let result = execute_operation(mut raw, line, mut readies, mut messages)?
+        emit_result(mut out, ordinal, line, result, raw)
+    }
+    out
+}

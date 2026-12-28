@@ -1,0 +1,136 @@
+namespace raft.spikes
+
+@derive(Copy, Eq)
+pub struct Entry {
+    pub term: u64
+    pub index: u64
+}
+
+@derive(Copy, Eq)
+pub struct Progress {
+    pub matched: u64
+    pub next: u64
+}
+
+pub struct Message {
+    pub entries: Vec<Entry>
+}
+
+pub struct Ready {
+    pub entries: Vec<Entry>
+}
+
+@derive(Copy)
+pub enum SpikeError {
+    Compacted
+    Unavailable
+}
+
+@derive(Copy)
+pub struct MemoryStorage {
+    pub value: u64
+}
+
+pub trait Storage {
+    fn read(x: Self, index: u64) -> u64
+}
+
+impl Storage for MemoryStorage {
+    fn read(x: MemoryStorage, index: u64) -> u64 {
+        x.value + index
+    }
+}
+
+pub service SpikeRandom default SpikeRandom.Fixed {
+    fn next() -> u64
+}
+
+pub layer SpikeRandom.Fixed: SpikeRandom {
+    fn next() -> u64 {
+        42
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SpikeEffect {
+    Add { amount: u64 }
+    Snapshot { value: u64 }
+}
+
+@derive(Copy)
+pub struct SpikeCore {
+    pub value: u64
+}
+
+pub struct SpikeOutcome {
+    pub value: u64
+    pub effects: Vec<SpikeEffect>
+}
+
+priv fn sorted_keys(m: Map<u64, u64>) -> Vec<u64> {
+    let keys = m.keys()
+    keys.sort()
+    keys
+}
+
+priv fn sorted_set_items(s: Set<u64>) -> Vec<u64> {
+    let items: Vec<u64> = [item for item in s.items_view()]
+    items.sort()
+    items
+}
+
+priv fn next_index(m: Map<u64, Progress>, id: u64) -> Option<u64> {
+    if m.get_view(id) is .Some(p) {
+        .Some(p.next)
+    } else {
+        .None
+    }
+}
+
+priv fn record_matched(mut m: Map<u64, Progress>, id: u64, matched: u64) {
+    let next = if m.get_view(id) is .Some(p) { p.next } else { matched + 1 }
+    m.insert(id, Progress { matched, next })
+}
+
+priv fn entry_at(entries: Vec<Entry>, index: u64) -> Option<Entry> {
+    for e in entries {
+        if e.index == index {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ready_from_message(message: Message) -> Ready {
+    Ready { entries: message.entries.clone() }
+}
+
+priv fn storage_read(index: u64) -> u64 fails { SpikeError } {
+    if index == 0 {
+        fail .Compacted
+    } else {
+        index
+    }
+}
+
+priv fn read_with<S: Storage>(s: S, index: u64) -> u64 {
+    Storage.read(s, index)
+}
+
+priv fn read_random() -> u64 needs { SpikeRandom } {
+    SpikeRandom.next()
+}
+
+priv fn record_add(mut core: SpikeCore, amount: u64, mut effects: Vec<SpikeEffect>) {
+    core.value += amount
+    effects.push(SpikeEffect.Add { amount })
+}
+
+priv fn apply_batch(mut core: SpikeCore, amounts: Vec<u64>) -> SpikeOutcome {
+    let effects: Vec<SpikeEffect> = []
+    for amount in amounts {
+        record_add(mut core, amount, mut effects)
+    }
+    effects.push(SpikeEffect.Snapshot { value: core.value })
+    SpikeOutcome { value: core.value, effects }
+}

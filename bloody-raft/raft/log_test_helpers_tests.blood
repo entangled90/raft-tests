@@ -1,0 +1,52 @@
+namespace raft
+
+priv fn test_entries(start: u64, terms: Vec<u64>) -> Vec<raft.raftpb.Entry> {
+    let entries: Vec<raft.raftpb.Entry> = []
+    let index = start
+    for term in terms {
+        entries.push(raft.raftpb.Entry { term: .Some(term), index: .Some(index) })
+        index += 1
+    }
+    entries
+}
+
+priv fn test_term_range(start: u64, from: u64, to: u64) -> Vec<raft.raftpb.Entry> {
+    let entries: Vec<raft.raftpb.Entry> = []
+    let index = start
+    let term = from
+    while term < to {
+        entries.push(raft.raftpb.Entry {
+            term: .Some(term),
+            index: .Some(index),
+            entry_type: .Some(.EntryNormal),
+        })
+        index += 1
+        term += 1
+    }
+    entries
+}
+
+priv fn test_snapshot(index: u64, term: u64) -> raft.raftpb.Snapshot {
+    raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(index),
+            term: .Some(term),
+        }),
+    }
+}
+
+priv fn test_conf_state(voters: Vec<u64>) -> raft.raftpb.ConfState {
+    raft.raftpb.ConfState { voters: voters.clone() }
+}
+
+priv fn assert_test_entries(actual: Vec<raft.raftpb.Entry>, expected: Vec<raft.raftpb.Entry>) {
+    assert actual == expected
+}
+
+priv fn concat_entries(left: Vec<raft.raftpb.Entry>, right: Vec<raft.raftpb.Entry>) -> Vec<raft.raftpb.Entry> {
+    let result = left.slice(0, left.len())
+    for entry in right {
+        result.push(entry.clone())
+    }
+    result
+}

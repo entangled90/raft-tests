@@ -1,0 +1,97 @@
+namespace raft
+
+priv fn flow_leader() -> Raft<MemoryStorage> fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        node.trk.progress.insert(2, progress)
+    }
+    node
+}
+
+priv fn flow_propose(mut node: Raft<MemoryStorage>) -> Vec<raft.raftpb.Message> fails { LogError, RaftError, raft.tracker.TrackerError } {
+    let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+    read_test_messages(mut node)?
+}
+
+priv fn flow_assert_paused(node: Raft<MemoryStorage>) -> () fails { RaftError, raft.tracker.TrackerError } {
+    let progress = node.trk.progress.get_cloned(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.is_paused()?
+}
+
+priv fn flow_fill(mut node: Raft<MemoryStorage>) -> () fails { LogError, RaftError, raft.tracker.TrackerError } {
+    for _ in 0..node.trk.max_inflight {
+        let messages = flow_propose(mut node)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgApp)
+    }
+}
+
+test "M6 flow msg app fills the window and then pauses" {
+    let node = flow_leader()?
+    flow_fill(mut node)?
+    flow_assert_paused(node)?
+    for _ in 0..10 {
+        let messages = flow_propose(mut node)?
+        assert messages.is_empty()
+    }
+}
+
+test "M6 flow append responses move the window and stale responses do not" {
+    let node = flow_leader()?
+    flow_fill(mut node)?
+    for index in 2..node.trk.max_inflight {
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2),
+            to_id: .Some(1),
+            message_type: .Some(.MsgAppResp),
+            index: .Some(index),
+        }))?
+        let _ = read_test_messages(mut node)?
+        let messages = flow_propose(mut node)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgApp)
+        flow_assert_paused(node)?
+        for stale in 0..index {
+            let _ = node.step(.Some(raft.raftpb.Message {
+                from_id: .Some(2),
+                to_id: .Some(1),
+                message_type: .Some(.MsgAppResp),
+                index: .Some(stale),
+            }))?
+            flow_assert_paused(node)?
+        }
+    }
+}
+
+test "M6 flow heartbeat responses emit empty appends while full" {
+    let node = flow_leader()?
+    flow_fill(mut node)?
+    for heartbeats in 1..5 {
+        for _ in 0..heartbeats {
+            flow_assert_paused(node)?
+            let _ = node.step(.Some(raft.raftpb.Message {
+                from_id: .Some(2),
+                to_id: .Some(1),
+                message_type: .Some(.MsgHeartbeatResp),
+            }))?
+            let messages = read_test_messages(mut node)?
+            assert messages.len() == 1
+            assert messages[0].message_type is .Some(.MsgApp)
+            assert messages[0].entries.is_empty()
+        }
+        for _ in 0..10 {
+            flow_assert_paused(node)?
+            let messages = flow_propose(mut node)?
+            assert messages.is_empty()
+        }
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2),
+            to_id: .Some(1),
+            message_type: .Some(.MsgHeartbeatResp),
+        }))?
+        let _ = read_test_messages(mut node)?
+    }
+}

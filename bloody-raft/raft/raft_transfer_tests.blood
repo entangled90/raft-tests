@@ -1,0 +1,251 @@
+namespace raft
+
+priv fn assert_transfer_state(network: TestNetwork, state: StateType, lead: u64) -> () fails { RaftError } {
+    let node = network_node(network, 1)?
+    assert node.state == state
+    assert node.lead == lead
+    assert node.lead_transferee == NONE
+}
+
+priv fn transfer_message(from: u64, to: u64) -> raft.raftpb.Message {
+    raft.raftpb.Message { from_id: .Some(from), to_id: .Some(to), message_type: .Some(.MsgTransferLeader) }
+}
+
+priv fn hup_message(id: u64) -> raft.raftpb.Message {
+    raft.raftpb.Message { from_id: .Some(id), to_id: .Some(id), message_type: .Some(.MsgHup) }
+}
+
+priv fn empty_proposal(id: u64) -> raft.raftpb.Message {
+    raft.raftpb.Message {
+        from_id: .Some(id), to_id: .Some(id), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {}],
+    }
+}
+
+test "M6 core leader transfer to up-to-date node" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.lead == 1
+    network_send_one(mut network, transfer_message(2, 1))?
+    assert_transfer_state(network, .StateFollower, 2)?
+    network_send_one(mut network, empty_proposal(1))?
+    network_send_one(mut network, transfer_message(1, 2))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer to up-to-date node from follower" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.lead == 1
+    network_send_one(mut network, transfer_message(2, 2))?
+    assert_transfer_state(network, .StateFollower, 2)?
+    network_send_one(mut network, empty_proposal(1))?
+    network_send_one(mut network, transfer_message(1, 1))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer with check quorum" {
+    let network = network_new([.New, .New, .New], false)?
+    for id in ids_by_size(3) {
+        let node = network_take(mut network, id)?
+        node.check_quorum = true
+        node.randomized_election_timeout = node.election_timeout + id
+        network_put(mut network, id, move node)
+    }
+    let timeout = network_node(network, 2)?.election_timeout
+    network_tick_node(mut network, 2, timeout)?
+    network_send_one(mut network, hup_message(1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    network_send_one(mut network, transfer_message(2, 1))?
+    assert_transfer_state(network, .StateFollower, 2)?
+    network_send_one(mut network, empty_proposal(1))?
+    network_send_one(mut network, transfer_message(1, 2))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer to slow follower" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, empty_proposal(1))?
+    network_recover(mut network)
+    let leader = network_node(network, 1)?
+    let progress = leader.trk.progress.get_view(3) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.r#match == 1
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert_transfer_state(network, .StateFollower, 3)?
+}
+
+test "M6 core leader transfer after snapshot" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, empty_proposal(1))?
+    let leader = network_take(mut network, 1)?
+    let _ = next_test_entries(mut leader)?
+    let applied = leader.raft_log.applied
+    let voters = leader.trk.voter_nodes()
+    let _ = leader.raft_log.storage.create_snapshot(applied, .Some(raft.raftpb.ConfState { voters }), .None)?
+    leader.raft_log.storage.compact(applied)?
+    network_put(mut network, 1, move leader)
+    network_recover(mut network)
+    let leader = network_node(network, 1)?
+    let progress = leader.trk.progress.get_view(3) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.r#match == 1
+    network.hook = .DelaySuccessfulAppendFromThree
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.state is .StateLeader
+    assert !network.deferred.is_empty()
+    let follower = network_take(mut network, 3)?
+    let snapshot = follower.raft_log.next_unstable_snapshot() ?? fail RaftError.Message { message: "missing snapshot" }
+    follower.raft_log.storage.apply_snapshot(snapshot)?
+    follower.applied_snap(snapshot)?
+    network_put(mut network, 3, move follower)
+    network.hook = .NoHook
+    let deferred = network_take_deferred(mut network)
+    network_send(mut network, deferred)?
+    assert_transfer_state(network, .StateFollower, 3)?
+}
+
+test "M6 core leader transfer to self" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_send_one(mut network, transfer_message(1, 1))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer to nonexistent node" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_send_one(mut network, transfer_message(4, 1))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer timeout" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    let leader = network_node(network, 1)?
+    network_tick_node(mut network, 1, leader.heartbeat_timeout)?
+    assert network_node(network, 1)?.lead_transferee == 3
+    let leader = network_node(network, 1)?
+    network_tick_node(mut network, 1, leader.election_timeout - leader.heartbeat_timeout)?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer drops proposals" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    let leader = network_take(mut network, 1)?
+    let _ = next_test_entries(mut leader)?
+    network_put(mut network, 1, move leader)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    network_send_one(mut network, empty_proposal(1))?
+    let leader = network_take(mut network, 1)?
+    let dropped = try {
+        let _ = leader.step(.Some(empty_proposal(1)))?
+        false
+    } catch {
+        RaftError.ProposalDropped => true
+        failure => fail failure
+    }
+    assert dropped
+    let progress = leader.trk.progress.get_view(1) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.r#match == 1
+    network_put(mut network, 1, move leader)
+}
+
+test "M6 core leader transfer receives higher term vote" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    network_send_one(mut network, raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(2), message_type: .Some(.MsgHup),
+        index: .Some(1), term: .Some(2),
+    })?
+    assert_transfer_state(network, .StateFollower, 2)?
+}
+
+test "M6 core leader transfer remove node" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_ignore(mut network, .MsgTimeoutNow)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    let leader = network_take(mut network, 1)?
+    let _ = leader.apply_conf_change(membership_change(.ConfChangeRemoveNode, 3))?
+    network_put(mut network, 1, move leader)
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer demote node" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_ignore(mut network, .MsgTimeoutNow)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    let leader = network_take(mut network, 1)?
+    let _ = leader.apply_conf_change(raft.raftpb.ConfChangeV2 {
+        changes: [
+            raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(3) },
+            raft.raftpb.ConfChangeSingle { change_type: .Some(.ConfChangeAddLearnerNode), node_id: .Some(3) },
+        ],
+    })?
+    let _ = leader.apply_conf_change(raft.raftpb.ConfChangeV2 {})?
+    network_put(mut network, 1, move leader)
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer back to self" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    network_send_one(mut network, transfer_message(1, 1))?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core leader transfer second transfer to another node" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    network_send_one(mut network, transfer_message(2, 1))?
+    assert_transfer_state(network, .StateFollower, 2)?
+}
+
+test "M6 core leader transfer second transfer to same node does not extend timeout" {
+    let network = network_new([.New, .New, .New], false)?
+    network_send_one(mut network, hup_message(1))?
+    network_isolate(mut network, 3)
+    network_send_one(mut network, transfer_message(3, 1))?
+    assert network_node(network, 1)?.lead_transferee == 3
+    let leader = network_node(network, 1)?
+    network_tick_node(mut network, 1, leader.heartbeat_timeout)?
+    network_send_one(mut network, transfer_message(3, 1))?
+    let leader = network_node(network, 1)?
+    network_tick_node(mut network, 1, leader.election_timeout - leader.heartbeat_timeout)?
+    assert_transfer_state(network, .StateLeader, 1)?
+}
+
+test "M6 core transfer nonmember remains follower" {
+    let node = new_test_raft(1, [2, 3, 4])?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgTimeoutNow),
+    }))?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgVoteResp),
+    }))?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(3), to_id: .Some(1), message_type: .Some(.MsgVoteResp),
+    }))?
+    assert node.state is .StateFollower
+}

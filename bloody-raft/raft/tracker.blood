@@ -1,0 +1,546 @@
+namespace raft.tracker
+
+@derive(Copy, Eq)
+pub enum StateType {
+    StateProbe
+    StateReplicate
+    StateSnapshot
+    Unknown { value: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum TrackerError {
+    InflightsFull
+    UnhandledState { state: StateType }
+    UnexpectedState
+    InvalidStateType { value: u64 }
+}
+
+priv fn state_display(state: StateType) -> str {
+    match state {
+        .StateProbe => "StateProbe"
+        .StateReplicate => "StateReplicate"
+        .StateSnapshot => "StateSnapshot"
+        .Unknown { value } => std.text.show(value)
+    }
+}
+
+impl std.Show for TrackerError {
+    fn show(value: Self, mut out: str) {
+        match value {
+            .InflightsFull => out.push("cannot add into a Full inflights")
+            .UnhandledState { state } => {
+                let display = state_display(state)
+                out.push("sending append in unhandled state $display")
+            }
+            .UnexpectedState => out.push("unexpected state")
+            .InvalidStateType { value: raw } => out.push("invalid state type $raw")
+        }
+    }
+}
+
+pub fn state_number(state: StateType) -> u64 {
+    match state {
+        .StateProbe => 0
+        .StateReplicate => 1
+        .StateSnapshot => 2
+        .Unknown { value } => value
+    }
+}
+
+pub fn state_from_number(value: u64) -> StateType {
+    match value {
+        0 => .StateProbe
+        1 => .StateReplicate
+        2 => .StateSnapshot
+        _ => .Unknown { value }
+    }
+}
+
+pub fn state_string(state: StateType) -> str fails { TrackerError } {
+    match state {
+        .StateProbe => "StateProbe"
+        .StateReplicate => "StateReplicate"
+        .StateSnapshot => "StateSnapshot"
+        .Unknown { value } => fail .InvalidStateType { value }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Inflight {
+    index: u64 = 0
+    bytes: u64 = 0
+}
+
+@derive(Eq)
+pub struct Inflights {
+    priv start: u64 = 0
+    priv count: u64 = 0
+    priv bytes: u64 = 0
+    priv size: u64 = 0
+    priv max_bytes: u64 = 0
+    priv buffer: Vec<Inflight> = []
+}
+
+pub fn Inflights.new(size: u64, max_bytes: u64) -> Inflights {
+    Inflights { size, max_bytes }
+}
+
+pub fn Inflights.full(inflights: Inflights) -> bool {
+    inflights.count == inflights.size || (inflights.max_bytes != 0 && inflights.bytes >= inflights.max_bytes)
+}
+
+pub fn Inflights.count(inflights: Inflights) -> u64 {
+    inflights.count
+}
+
+pub fn Inflights.reset(mut inflights: Inflights) {
+    inflights.start = 0
+    inflights.count = 0
+    inflights.bytes = 0
+}
+
+priv fn Inflights.grow(mut inflights: Inflights) {
+    let old_size = inflights.buffer.len()
+    let new_size = if old_size == 0 {
+        1
+    } else if old_size * 2 > inflights.size {
+        inflights.size
+    } else {
+        old_size * 2
+    }
+    let buffer: Vec<Inflight> = Vec.with_capacity(new_size)
+    for i in 0..new_size {
+        if i < old_size {
+            buffer.push(inflights.buffer[i])
+        } else {
+            buffer.push(Inflight {})
+        }
+    }
+    inflights.buffer = buffer
+}
+
+pub fn Inflights.add(mut inflights: Inflights, index: u64, bytes: u64) fails { TrackerError } {
+    if inflights.full() {
+        fail .InflightsFull
+    }
+    let next = inflights.start + inflights.count
+    let next = if next >= inflights.size { next - inflights.size } else { next }
+    if next >= inflights.buffer.len() {
+        inflights.grow()
+    }
+    inflights.buffer[next] = Inflight { index, bytes }
+    inflights.count += 1
+    inflights.bytes = inflights.bytes.wrapping_add(bytes)
+}
+
+pub fn Inflights.free_le(mut inflights: Inflights, to: u64) {
+    if inflights.count == 0 || to < inflights.buffer[inflights.start].index {
+        return
+    }
+    let idx = inflights.start
+    let freed: u64 = 0
+    let i: u64 = 0
+    while i < inflights.count && to >= inflights.buffer[idx].index {
+        freed = freed.wrapping_add(inflights.buffer[idx].bytes)
+        idx += 1
+        if idx >= inflights.size {
+            idx -= inflights.size
+        }
+        i += 1
+    }
+    inflights.count -= i
+    inflights.bytes = inflights.bytes.wrapping_sub(freed)
+    inflights.start = idx
+    if inflights.count == 0 {
+        inflights.start = 0
+    }
+}
+
+pub fn inflights_canonical(inflights: Inflights) -> str {
+    let out = "start=${inflights.start} count=${inflights.count} bytes=${inflights.bytes} size=${inflights.size} max_bytes=${inflights.max_bytes} buffer="
+    for i in 0..inflights.buffer.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let index = inflights.buffer[i].index
+        let bytes = inflights.buffer[i].bytes
+        out.push("$index:$bytes")
+    }
+    out
+}
+
+@derive(Eq)
+pub struct Progress {
+    pub r#match: u64 = 0
+    pub next: u64 = 0
+    priv sent_commit: u64 = 0
+    pub state: StateType = .StateProbe
+    pub pending_snapshot: u64 = 0
+    pub recent_active: bool = false
+    pub msg_app_flow_paused: bool = false
+    pub inflights: Inflights = Inflights {}
+    pub is_learner: bool = false
+}
+
+pub fn Progress.new(match_index: u64, next: u64, move inflights: Inflights) -> Progress {
+    Progress { r#match: match_index, next, inflights }
+}
+
+pub fn Progress.reset_state(mut progress: Progress, state: StateType) {
+    progress.msg_app_flow_paused = false
+    progress.pending_snapshot = 0
+    progress.state = state
+    progress.inflights.reset()
+}
+
+pub fn Progress.become_probe(mut progress: Progress) {
+    if progress.state is .StateSnapshot {
+        let pending = progress.pending_snapshot
+        progress.reset_state(.StateProbe)
+        progress.next = std.num.max(progress.r#match.wrapping_add(1), pending.wrapping_add(1))
+    } else {
+        progress.reset_state(.StateProbe)
+        progress.next = progress.r#match.wrapping_add(1)
+    }
+    progress.sent_commit = std.num.min(progress.sent_commit, progress.next.wrapping_sub(1))
+}
+
+pub fn Progress.become_replicate(mut progress: Progress) {
+    progress.reset_state(.StateReplicate)
+    progress.next = progress.r#match.wrapping_add(1)
+}
+
+pub fn Progress.become_snapshot(mut progress: Progress, snapshot_index: u64) {
+    progress.reset_state(.StateSnapshot)
+    progress.pending_snapshot = snapshot_index
+    progress.next = snapshot_index.wrapping_add(1)
+    progress.sent_commit = snapshot_index
+}
+
+pub fn Progress.sent_entries(mut progress: Progress, entries: u64, bytes: u64) fails { TrackerError } {
+    match progress.state {
+        .StateReplicate => {
+            if entries > 0 {
+                progress.next = progress.next.wrapping_add(entries)
+                progress.inflights.add(progress.next.wrapping_sub(1), bytes)?
+            }
+            progress.msg_app_flow_paused = progress.inflights.full()
+        }
+        .StateProbe => {
+            if entries > 0 {
+                progress.msg_app_flow_paused = true
+            }
+        }
+        _ => fail .UnhandledState { state: progress.state }
+    }
+}
+
+pub fn Progress.can_bump_commit(progress: Progress, index: u64) -> bool {
+    index > progress.sent_commit && progress.sent_commit < progress.next.wrapping_sub(1)
+}
+
+pub fn Progress.sent_commit(mut progress: Progress, commit: u64) {
+    progress.sent_commit = commit
+}
+
+pub fn Progress.maybe_update(mut progress: Progress, index: u64) -> bool {
+    if index <= progress.r#match {
+        return false
+    }
+    progress.r#match = index
+    progress.next = std.num.max(progress.next, index.wrapping_add(1))
+    progress.msg_app_flow_paused = false
+    true
+}
+
+pub fn Progress.maybe_decr_to(mut progress: Progress, rejected: u64, match_hint: u64) -> bool {
+    if progress.state is .StateReplicate {
+        if rejected <= progress.r#match {
+            return false
+        }
+        progress.next = progress.r#match.wrapping_add(1)
+        progress.sent_commit = std.num.min(progress.sent_commit, progress.next.wrapping_sub(1))
+        return true
+    }
+    if progress.next.wrapping_sub(1) != rejected {
+        return false
+    }
+    progress.next = std.num.max(
+        std.num.min(rejected, match_hint.wrapping_add(1)),
+        progress.r#match.wrapping_add(1),
+    )
+    progress.sent_commit = std.num.min(progress.sent_commit, progress.next.wrapping_sub(1))
+    progress.msg_app_flow_paused = false
+    true
+}
+
+pub fn Progress.is_paused(progress: Progress) -> bool fails { TrackerError } {
+    match progress.state {
+        .StateProbe | .StateReplicate => progress.msg_app_flow_paused
+        .StateSnapshot => true
+        .Unknown { .. } => fail .UnexpectedState
+    }
+}
+
+pub fn Progress.string(progress: Progress) -> str fails { TrackerError } {
+    let out = state_string(progress.state)?
+    let match_index = progress.r#match
+    let next = progress.next
+    out.push(" match=$match_index next=$next")
+    if progress.is_learner {
+        out.push(" learner")
+    }
+    if progress.is_paused()? {
+        out.push(" paused")
+    }
+    if progress.pending_snapshot > 0 {
+        let pending = progress.pending_snapshot
+        out.push(" pendingSnap=$pending")
+    }
+    if !progress.recent_active {
+        out.push(" inactive")
+    }
+    let count = progress.inflights.count()
+    if count > 0 {
+        out.push(" inflight=$count")
+        if progress.inflights.full() {
+            out.push("[full]")
+        }
+    }
+    out
+}
+
+pub fn progress_canonical(progress: Progress) -> str {
+    let state = state_number(progress.state)
+    let inflights = inflights_canonical(progress.inflights)
+    "match=${progress.r#match} next=${progress.next} sent_commit=${progress.sent_commit} state=$state pending_snapshot=${progress.pending_snapshot} recent_active=${progress.recent_active} msg_app_flow_paused=${progress.msg_app_flow_paused} is_learner=${progress.is_learner} inflights=[$inflights]"
+}
+
+pub fn progress_map_string(progress: Map<u64, Progress>) -> str fails { TrackerError } {
+    let ids = progress.keys()
+    ids.sort()
+    let out = ""
+    for id in ids {
+        let value = progress.get_view(id) ?? fail .UnexpectedState
+        let text = value.string()?
+        out.push("$id: $text\n")
+    }
+    out
+}
+
+@derive(Eq)
+pub struct Config {
+    pub voters: raft.quorum.JointConfig = raft.quorum.JointConfig {}
+    pub auto_leave: bool = false
+    pub learners: Option<Set<u64>> = .None
+    pub learners_next: Option<Set<u64>> = .None
+}
+
+priv fn set_string(sets: Option<Set<u64>>) -> str {
+    if sets is .Some(values) {
+        raft.quorum.MajorityConfig { voters: values.clone() }.string()
+    } else {
+        ""
+    }
+}
+
+priv fn set_slice(sets: Option<Set<u64>>) -> Vec<u64> {
+    if sets is .Some(values) {
+        let ids: Vec<u64> = [id for id in values.items_view()]
+        ids.sort()
+        ids
+    } else {
+        []
+    }
+}
+
+pub fn config_string(config: Config) -> str {
+    let out = "voters=${config.voters.string()}"
+    if config.learners is .Some(_) {
+        let learners = set_string(config.learners)
+        out.push(" learners=$learners")
+    }
+    if config.learners_next is .Some(_) {
+        let learners_next = set_string(config.learners_next)
+        out.push(" learners_next=$learners_next")
+    }
+    if config.auto_leave {
+        out.push(" autoleave")
+    }
+    out
+}
+
+pub fn Config.clone_config(config: Config) -> Config {
+    Config {
+        voters: raft.quorum.JointConfig {
+            first: raft.quorum.MajorityConfig { voters: config.voters.first.voters.clone() },
+            second: raft.quorum.MajorityConfig { voters: config.voters.second.voters.clone() },
+        },
+        learners: config.learners.clone(),
+        learners_next: config.learners_next.clone(),
+    }
+}
+
+pub fn config_canonical(config: Config) -> str {
+    let voters = config.voters.string()
+    let learners_present = config.learners is .Some(_)
+    let learners = set_string(config.learners)
+    let learners_next_present = config.learners_next is .Some(_)
+    let learners_next = set_string(config.learners_next)
+    "voters=$voters auto_leave=${config.auto_leave} learners_present=$learners_present learners=$learners learners_next_present=$learners_next_present learners_next=$learners_next"
+}
+
+pub struct ProgressTracker {
+    pub config: Config = Config {}
+    pub progress: Map<u64, Progress> = Map.new()
+    pub votes: Map<u64, bool> = Map.new()
+    pub max_inflight: u64 = 0
+    pub max_inflight_bytes: u64 = 0
+}
+
+@derive(Copy)
+pub struct VoteTally {
+    pub granted: u64
+    pub rejected: u64
+    pub result: raft.quorum.VoteResult
+}
+
+pub fn make_progress_tracker(max_inflight: u64, max_bytes: u64) -> ProgressTracker {
+    ProgressTracker { max_inflight, max_inflight_bytes: max_bytes }
+}
+
+pub fn ProgressTracker.conf_state(tracker: ProgressTracker) -> raft.raftpb.ConfState {
+    raft.raftpb.ConfState {
+        voters: tracker.config.voters.first.slice(),
+        voters_outgoing: tracker.config.voters.second.slice(),
+        learners: set_slice(tracker.config.learners),
+        learners_next: set_slice(tracker.config.learners_next),
+        auto_leave: .Some(tracker.config.auto_leave),
+    }
+}
+
+pub fn ProgressTracker.is_singleton(tracker: ProgressTracker) -> bool {
+    tracker.config.voters.first.len() == 1 && tracker.config.voters.second.len() == 0
+}
+
+impl raft.quorum.AckedIndexer for ProgressTracker {
+    fn acked_index(tracker: ProgressTracker, voter_id: u64) -> Option<u64> {
+        if tracker.progress.get_view(voter_id) is .Some(progress) {
+            .Some(progress.r#match)
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn ProgressTracker.committed(tracker: ProgressTracker) -> u64 {
+    tracker.config.voters.committed_index(tracker)
+}
+
+priv fn sorted_progress_ids(progress: Map<u64, Progress>) -> Vec<u64> {
+    let ids = progress.keys()
+    ids.sort()
+    ids
+}
+
+pub fn ProgressTracker.visit(tracker: ProgressTracker, f: |u64, view Progress| -> ()) {
+    for id in sorted_progress_ids(tracker.progress) {
+        if tracker.progress.get_view(id) is .Some(progress) {
+            f(id, progress)
+        }
+    }
+}
+
+pub fn ProgressTracker.modify(mut tracker: ProgressTracker, id: u64, f: |mut Progress| -> ()) -> bool {
+    tracker.progress.modify(id, f)
+}
+
+pub fn ProgressTracker.quorum_active(tracker: ProgressTracker) -> bool {
+    let votes: Map<u64, bool> = Map.new()
+    for id in sorted_progress_ids(tracker.progress) {
+        if tracker.progress.get_view(id) is .Some(progress) {
+            if !progress.is_learner {
+                votes.insert(id, progress.recent_active)
+            }
+        }
+    }
+    tracker.config.voters.vote_result(votes) is .VoteWon
+}
+
+pub fn ProgressTracker.voter_nodes(tracker: ProgressTracker) -> Vec<u64> {
+    let ids: Vec<u64> = [id for id in tracker.config.voters.ids().items_view()]
+    ids.sort()
+    ids
+}
+
+pub fn ProgressTracker.learner_nodes(tracker: ProgressTracker) -> Option<Vec<u64>> {
+    if tracker.config.learners is .Some(values) {
+        if values.len() > 0 {
+            return .Some(set_slice(tracker.config.learners))
+        }
+    }
+    .None
+}
+
+pub fn ProgressTracker.reset_votes(mut tracker: ProgressTracker) {
+    tracker.votes = Map.new()
+}
+
+pub fn ProgressTracker.record_vote(mut tracker: ProgressTracker, id: u64, vote: bool) {
+    if !tracker.votes.contains(id) {
+        tracker.votes.insert(id, vote)
+    }
+}
+
+pub fn ProgressTracker.tally_votes(tracker: ProgressTracker) -> VoteTally {
+    let granted: u64 = 0
+    let rejected: u64 = 0
+    for id in sorted_progress_ids(tracker.progress) {
+        if tracker.progress.get_view(id) is .Some(progress) {
+            if !progress.is_learner {
+                if tracker.votes.lookup(id) is .Some(vote) {
+                    if vote {
+                        granted += 1
+                    } else {
+                        rejected += 1
+                    }
+                }
+            }
+        }
+    }
+    VoteTally {
+        granted,
+        rejected,
+        result: tracker.config.voters.vote_result(tracker.votes),
+    }
+}
+
+pub fn tracker_canonical(tracker: ProgressTracker) -> str {
+    let config = config_canonical(tracker.config)
+    let out = "config=[$config] max_inflight=${tracker.max_inflight} max_inflight_bytes=${tracker.max_inflight_bytes} progress=["
+    let ids = sorted_progress_ids(tracker.progress)
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let id = ids[i]
+        if tracker.progress.get_view(id) is .Some(progress) {
+            let canonical = progress_canonical(progress)
+            out.push("$id:[$canonical]")
+        }
+    }
+    out.push("] votes=[")
+    let vote_ids = tracker.votes.keys()
+    vote_ids.sort()
+    for i in 0..vote_ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let id = vote_ids[i]
+        let vote = tracker.votes.lookup(id) ?? false
+        out.push("$id:$vote")
+    }
+    out.push("]")
+    out
+}

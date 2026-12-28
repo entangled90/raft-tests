@@ -1,0 +1,184 @@
+namespace raft
+
+priv fn invalid_persist(mut raw: RawNode<MemoryStorage>, ready: Ready) -> () fails { LogError } {
+    raw.raft.raft_log.storage.append(ready.entries)?
+    raw.raft.raft_log.storage.set_hard_state(ready.hard_state)
+}
+
+priv fn invalid_double_accept_error(mut raw: RawNode<MemoryStorage>) -> str fails { RawNodeError, LogError } {
+    try {
+        let _ = raw.ready()?
+        ""
+    } catch {
+        RawNodeError.ReadyAlreadyAccepted => "two accepted Ready structs without call to Advance"
+        failure => fail failure
+    }
+}
+
+priv fn invalid_async_advance_error(mut raw: RawNode<MemoryStorage>) -> str fails { RawNodeError } {
+    try {
+        raw.advance(Ready {})?
+        ""
+    } catch {
+        RawNodeError.AdvanceWithAsyncStorageWrites => "Advance must not be called when using AsyncStorageWrites"
+        failure => fail failure
+    }
+}
+
+priv fn invalid_early_apply_error(mut raw: RawNode<MemoryStorage>, message: raft.raftpb.Message) -> str fails { RawNodeError, LogError, RaftError, raft.tracker.TrackerError } {
+    try {
+        let _ = raw.step(message.clone())?
+        ""
+    } catch {
+        LogError.AppliedOutOfBounds { index, previous, committed } => "applied($index) is out of range [prevApplied($previous), committed($committed)]"
+        failure => fail failure
+    }
+}
+
+test "RawNode.empty Ready and Advance are repeatable without dependency checks" {
+    let raw = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    assert !raw.has_ready()?
+    raw.advance(Ready {})?
+    for _ in 0..3 {
+        let ready = raw.ready()?
+        assert describe_ready(ready) == "<empty Ready>"
+        assert !ready.must_sync
+        assert ready.soft_state is .None && ready.hard_state is .None
+        assert ready.entries.is_empty() && ready.committed_entries.is_empty() && ready.messages.is_empty()
+        raw.advance(Ready {})?
+        raw.advance(ready)?
+        assert !raw.has_ready()?
+    }
+}
+
+test "RawNode.repeated acceptance fails only when Advance work is pending" {
+    let pending = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let _ = pending.campaign()?
+    let _ = pending.ready()?
+    assert !pending.steps_on_advance.is_empty()
+    assert invalid_double_accept_error(mut pending)? == "two accepted Ready structs without call to Advance"
+
+    let unpending = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let message = raft.raftpb.Message { context: .Some(std.bytes.of_str("external")) }
+    unpending.raft.msgs.push(message.clone())
+    let first = unpending.ready()?
+    assert first.messages == [message]
+    assert unpending.steps_on_advance.is_empty()
+    let second = unpending.ready()?
+    assert describe_ready(second) == "<empty Ready>"
+    unpending.advance(first)?
+    unpending.advance(second)?
+    assert !unpending.has_ready()?
+}
+
+test "RawNode.Advance ignores actual empty and stale Ready parameters" {
+    let actual = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let empty = RawNode.new(test_config(1, storage_with_peers([1])?))?
+    let _ = actual.campaign()?
+    let _ = empty.campaign()?
+    let stale = actual.ready_without_accept()?
+    for _ in 0..4 {
+        let actual_ready = actual.ready()?
+        let empty_ready = empty.ready()?
+        assert describe_ready(actual_ready) == describe_ready(empty_ready)
+        invalid_persist(mut actual, actual_ready)?
+        invalid_persist(mut empty, empty_ready)?
+        actual.advance(actual_ready)?
+        empty.advance(Ready {})?
+        assert raft_canonical(actual.raft) == raft_canonical(empty.raft)
+        assert actual.basic_status().applied == empty.basic_status().applied
+    }
+    assert actual.basic_status().applied == 1
+    assert !actual.has_ready()? && !empty.has_ready()?
+    let before_actual = raft_canonical(actual.raft)
+    let before_empty = raft_canonical(empty.raft)
+    actual.advance(stale)?
+    empty.advance(stale)?
+    actual.advance(Ready {})?
+    empty.advance(Ready {})?
+    assert raft_canonical(actual.raft) == before_actual
+    assert raft_canonical(empty.raft) == before_empty
+}
+
+test "RawNode.async append responses converge when stabilized before acknowledgement" {
+    let ordered_config = test_config(1, storage_with_peers([1])?)
+    ordered_config.async_storage_writes = true
+    let reversed_config = test_config(1, storage_with_peers([1])?)
+    reversed_config.async_storage_writes = true
+    let ordered = RawNode.new(ordered_config)?
+    let reversed = RawNode.new(reversed_config)?
+    let _ = ordered.campaign()?
+    let _ = reversed.campaign()?
+
+    let ordered_vote = ordered.ready()?
+    let reversed_vote = reversed.ready()?
+    invalid_persist(mut ordered, ordered_vote)?
+    invalid_persist(mut reversed, reversed_vote)?
+    for response in move ordered_vote.messages[0].responses.clone() {
+        let _ = ordered.step(response)?
+    }
+    for response in move reversed_vote.messages[0].responses.clone() {
+        let _ = reversed.step(response)?
+    }
+
+    let ordered_append = ordered.ready()?
+    let reversed_append = reversed.ready()?
+    assert describe_ready(ordered_append) == describe_ready(reversed_append)
+    invalid_persist(mut ordered, ordered_append)?
+    invalid_persist(mut reversed, reversed_append)?
+    let ordered_ack = ordered_append.messages[0].responses[0].clone()
+    let ordered_stable = ordered_append.messages[0].responses[1].clone()
+    let reversed_ack = reversed_append.messages[0].responses[0].clone()
+    let reversed_stable = reversed_append.messages[0].responses[1].clone()
+
+    let _ = ordered.step(ordered_ack)?
+    assert !ordered.raft.raft_log.unstable.entries.is_empty()
+    let ordered_gated = ordered.ready_without_accept()?
+    assert ordered_gated.committed_entries.is_empty()
+    let _ = reversed.step(reversed_stable.clone())?
+    assert reversed.raft.raft_log.unstable.entries.is_empty()
+    let reversed_gated = reversed.ready_without_accept()?
+    assert reversed_gated.committed_entries.is_empty()
+    assert ordered.basic_status().applied == 0 && reversed.basic_status().applied == 0
+
+    let _ = ordered.step(ordered_stable.clone())?
+    let _ = reversed.step(reversed_ack)?
+    let ordered_commit = ordered.ready()?
+    let reversed_commit = reversed.ready()?
+    assert describe_ready(ordered_commit) == describe_ready(reversed_commit)
+    assert ordered_commit.committed_entries.len() == 1
+    invalid_persist(mut ordered, ordered_commit)?
+    invalid_persist(mut reversed, reversed_commit)?
+
+    let ordered_apply = ordered_commit.messages[1].responses[0].clone()
+    let reversed_apply = reversed_commit.messages[1].responses[0].clone()
+    let _ = ordered.step(ordered_stable)?
+    let _ = reversed.step(reversed_stable)?
+    let _ = ordered.step(ordered_apply.clone())?
+    let _ = reversed.step(reversed_apply.clone())?
+    assert ordered.basic_status().applied == 1 && reversed.basic_status().applied == 1
+    let _ = ordered.step(ordered_apply)?
+    let _ = reversed.step(reversed_apply)?
+    assert ordered.basic_status().applied == 1 && reversed.basic_status().applied == 1
+    assert raft_canonical(ordered.raft) == raft_canonical(reversed.raft)
+    assert !ordered.has_ready()? && !reversed.has_ready()?
+}
+
+test "RawNode.async rejects early apply and Advance without changing state" {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.async_storage_writes = true
+    let raw = RawNode.new(config)?
+    let before = raft_canonical(raw.raft)
+    assert invalid_async_advance_error(mut raw)? == "Advance must not be called when using AsyncStorageWrites"
+    assert raft_canonical(raw.raft) == before
+
+    let early = raft.raftpb.Message {
+        message_type: .Some(.MsgStorageApplyResp),
+        from_id: .Some(LOCAL_APPLY_THREAD),
+        to_id: .Some(1),
+        term: .Some(0),
+        entries: [raft.raftpb.Entry { term: .Some(1), index: .Some(1) }],
+    }
+    assert invalid_early_apply_error(mut raw, early)? == "applied(1) is out of range [prevApplied(0), committed(0)]"
+    assert raft_canonical(raw.raft) == before
+}

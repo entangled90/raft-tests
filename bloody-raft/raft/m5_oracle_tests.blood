@@ -1,0 +1,28 @@
+namespace raft.m5_oracle
+
+test "M5 seeded oracle replay is deterministic and covers all operation lanes" {
+    let output = seeded_scenario()
+    assert output == seeded_scenario()
+    assert output.starts_with("schema=bloody-raft-m5-v1\nscenario=seeded\nseed=5489\n")
+    assert output.contains("op=1 directive=simple ")
+    assert output.contains("op=24 directive=simple ")
+    assert output.contains("op=25 directive=")
+    assert output.contains("op=48 directive=")
+    assert output.contains("op=49 directive=restore ")
+    assert output.contains("op=112 directive=restore ")
+    assert output.contains(" error=removed all voters\n")
+    assert output.contains("quorum=")
+    assert output.contains("tracker=config=[")
+}
+
+test "M5 fixture oracle replay includes canonical state and exact output" {
+    provide { std.sys.Host } {
+        let text = raft.test_paths.read_repository_text("reference/etcd-raft/confchange/testdata/zero.txt")?
+        let output = run_fixture("zero", text)?
+        assert output == run_fixture("zero", text)?
+        assert output.starts_with("schema=bloody-raft-m5-v1\nscenario=fixture\nfixture=zero\nseed=0\n")
+        assert output.contains("op=1 directive=simple input=v1 r0 v0 l0 error=\n")
+        assert output.contains("conf_state=voters=[1] voters_outgoing=[] learners=[] learners_next=[] auto_leave=Some(false)\n")
+        assert output.contains("output=voters=(1)\\n1: StateProbe match=0 next=1\\n\n")
+    }
+}

@@ -1,0 +1,420 @@
+namespace raft
+
+pub const MAX_FRAME_BYTES: u64 = 4_194_304
+
+@derive(Copy, Eq)
+pub enum TransportError {
+    EmptyFrame
+    MissingMessageType
+    FrameTooLarge { size: u64, maximum: u64 }
+    UnexpectedEof { needed: u64, read: u64 }
+    IncompleteFrame { buffered: u64 }
+    TrailingBytes { remaining: u64 }
+    MultipleFrames { count: u64 }
+    InvalidMessage { at: u64, fault: proto.Fault }
+    UnknownPeer { id: u64 }
+    ChannelClosed
+    InvalidPeers
+    Io { kind: std.sys.IoKind }
+}
+
+priv fn read_u32_be(bytes: [u8]) -> u64 {
+    (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+}
+
+priv fn validate_frame_size(size: u64) -> () fails { TransportError } {
+    if size == 0 {
+        fail TransportError.EmptyFrame
+    }
+    if size > MAX_FRAME_BYTES {
+        fail TransportError.FrameTooLarge { size, maximum: MAX_FRAME_BYTES }
+    }
+}
+
+priv fn decode_payload(payload: [u8]) -> raft.raftpb.Message fails { TransportError } {
+    let decoded: raft.raftpb.Message = try {
+        raft.raftpb.Message.decode(payload, proto.Options.standard())?
+    } catch {
+        proto.Error { at, fault } => fail TransportError.InvalidMessage { at, fault },
+    }
+    if decoded.message_type is .None {
+        fail TransportError.MissingMessageType
+    }
+    decoded
+}
+
+pub fn encode_frame(message: raft.raftpb.Message) -> Vec<u8> fails { TransportError } {
+    let payload = raft.raftpb.Message.encode(message)
+    validate_frame_size(payload.len())?
+    let frame = Vec.with_capacity<u8>(payload.len() + 4)
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_bytes(payload.view_of())
+    frame
+}
+
+priv fn decode_frame(frame: [u8]) -> raft.raftpb.Message fails { TransportError } {
+    if frame.len() < 4 {
+        fail TransportError.UnexpectedEof { needed: 4, read: frame.len() }
+    }
+    let size = read_u32_be(frame)
+    validate_frame_size(size)?
+    let needed = size + 4
+    if frame.len() < needed {
+        fail TransportError.UnexpectedEof { needed, read: frame.len() }
+    }
+    if frame.len() > needed {
+        fail TransportError.TrailingBytes { remaining: frame.len() - needed }
+    }
+    decode_payload(frame[4..needed])?
+}
+
+pub struct FrameDecoder {
+    priv buffered: std.bytes.Bytes,
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder { buffered: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub fn FrameDecoder.buffered_len(decoder: FrameDecoder) -> u64 {
+    decoder.buffered.len()
+}
+
+pub fn FrameDecoder.push(mut decoder: FrameDecoder, bytes: [u8]) -> Vec<raft.raftpb.Message> fails { TransportError } {
+    decoder.buffered.push_bytes(bytes)
+    let messages: Vec<raft.raftpb.Message> = []
+    while decoder.buffered.len() >= 4 {
+        let size = read_u32_be(decoder.buffered.view_of())
+        validate_frame_size(size)?
+        let total = size + 4
+        if decoder.buffered.len() < total {
+            break
+        }
+        let message = decode_payload(decoder.buffered.view_span(std.bytes.Span { off: 4, len: size.to_u32() }))?
+        messages.push(message)
+        decoder.buffered.consume(total)
+    }
+    messages
+}
+
+pub fn read_frame(fd: std.os.Fd) -> raft.raftpb.Message needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    let decoder = FrameDecoder.new()
+    while true {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let count = std.sys.Net.recv_upto(fd, mut chunk, 4096)?
+        if count == 0 {
+            fail TransportError.IncompleteFrame { buffered: decoder.buffered_len() }
+        }
+        let messages = decoder.push(chunk.view_of())?
+        if messages.len() == 1 {
+            if decoder.buffered_len() != 0 {
+                fail TransportError.TrailingBytes { remaining: decoder.buffered_len() }
+            }
+            return messages[0].clone()
+        }
+        if messages.len() > 1 {
+            fail TransportError.MultipleFrames { count: messages.len() }
+        }
+    }
+    raft.raftpb.Message {}
+}
+
+pub fn write_frame(fd: std.os.Fd, message: raft.raftpb.Message) -> () needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    let frame = encode_frame(message)?
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+pub fn tcp_listen_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+pub fn tcp_connect_loopback(port: u16, timeout: Option<std.os.Timespec>) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)?
+}
+
+pub fn tcp_local_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.local_port(fd)?
+}
+
+pub fn tcp_send(port: u16, message: raft.raftpb.Message, timeout: Option<std.os.Timespec>) -> () needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    let fd = tcp_connect_loopback(port, timeout)?
+    defer std.sys.Net.close_quiet(move fd)
+    write_frame(fd, message)?
+}
+
+priv fn tcp_receive(listener: std.os.Fd) -> raft.raftpb.Message needs { std.sys.Net } fails { std.sys.IoError, TransportError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    read_frame(fd)?
+}
+
+pub struct MessageChannel {
+    priv ch: std.sync.Channel<raft.raftpb.Message>,
+    priv keep_sink: std.sync.Sink<raft.raftpb.Message>,
+    priv keep_recv: std.sync.Receiver<raft.raftpb.Message>,
+}
+
+pub fn MessageChannel.new() -> MessageChannel {
+    let ch = std.sync.Channel.unbounded<raft.raftpb.Message>()
+    let keep_sink = ch.sink()
+    let keep_recv = ch.with_receiver { receiver => receiver.share() }
+    MessageChannel { ch, keep_sink, keep_recv }
+}
+
+pub fn MessageChannel.send(channel: MessageChannel, move message: raft.raftpb.Message) -> () fails { TransportError } {
+    let tx = channel.ch.sink()
+    defer std.sync.Sink.release(move tx)
+    let sent = tx.try_send(move message)
+    match move sent {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => {
+            let _ = item
+            fail TransportError.ChannelClosed
+        },
+        .Err(.Full { item }) => {
+            let _ = item
+            fail TransportError.ChannelClosed
+        },
+    }
+}
+
+pub fn MessageChannel.try_receive(channel: MessageChannel) -> Option<raft.raftpb.Message> {
+    if channel.ch.len() == 0 {
+        return .None
+    }
+    let next: Option<raft.raftpb.Message> = try {
+        .Some(channel.ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None,
+    }
+    next
+}
+
+pub fn MessageChannel.close(move channel: MessageChannel) -> () {
+    std.sync.Channel.close_drain(move channel.ch, |move message| {
+        let _ = message
+    })
+    std.sync.Sink.release(move channel.keep_sink)
+    std.sync.Receiver.release(move channel.keep_recv)
+}
+
+pub struct MemoryNetwork {
+    priv channels: Vec<MessageChannel>,
+    priv ids: Vec<u64>,
+}
+
+pub fn MemoryNetwork.new(ids: Vec<u64>) -> MemoryNetwork {
+    let sorted = ids.clone()
+    sorted.sort()
+    let channels = Vec.new_linear<MessageChannel>()
+    for id in sorted {
+        channels.push_linear(MessageChannel.new())
+    }
+    MemoryNetwork { channels, ids: sorted }
+}
+
+priv fn MemoryNetwork.index(network: MemoryNetwork, id: u64) -> Option<u64> {
+    for index in 0..network.ids.len() {
+        if network.ids[index] == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+pub fn MemoryNetwork.send(network: MemoryNetwork, to: u64, move message: raft.raftpb.Message) -> () fails { TransportError } {
+    let index = MemoryNetwork.index(network, to) ?? fail TransportError.UnknownPeer { id: to }
+    let channel = network.channels.view_linear()[index]
+    channel.send(move message)?
+}
+
+pub fn MemoryNetwork.try_receive(network: MemoryNetwork, id: u64) -> Option<raft.raftpb.Message> fails { TransportError } {
+    let index = MemoryNetwork.index(network, id) ?? fail TransportError.UnknownPeer { id }
+    let channel = network.channels.view_linear()[index]
+    channel.try_receive()
+}
+
+pub fn MemoryNetwork.close(move network: MemoryNetwork) -> () {
+    let MemoryNetwork { channels, ids } = move network
+    Vec.drain_with(move channels, |move channel| channel.close())
+    let _ = ids
+}
+
+pub trait Network {
+    fn send(network: Self, to: u64, move message: raft.raftpb.Message) -> () fails { TransportError }
+    fn try_receive(network: Self, id: u64) -> Option<raft.raftpb.Message> fails { TransportError }
+}
+
+impl Network for MemoryNetwork {
+    fn send(network: MemoryNetwork, to: u64, move message: raft.raftpb.Message) -> () fails { TransportError } {
+        MemoryNetwork.send(network, to, move message)?
+    }
+
+    fn try_receive(network: MemoryNetwork, id: u64) -> Option<raft.raftpb.Message> fails { TransportError } {
+        MemoryNetwork.try_receive(network, id)?
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TcpPeer {
+    pub id: u64,
+    pub port: u16,
+}
+
+pub struct TcpNetwork {
+    priv channels: Vec<MessageChannel>,
+    priv outgoing: Vec<MessageChannel>,
+    priv ids: Vec<u64>,
+    priv ports: Vec<u16>,
+    priv timeout_sec: i64,
+    priv timeout_nsec: i64,
+}
+
+pub fn TcpNetwork.new(peers: Vec<TcpPeer>, timeout: std.os.Timespec) -> TcpNetwork fails { TransportError } {
+    if peers.is_empty() {
+        fail TransportError.InvalidPeers
+    }
+    let sorted = peers.clone()
+    sorted.sort_by_key(|peer| peer.id)
+    for index in 1..sorted.len() {
+        if sorted[index - 1].id == sorted[index].id {
+            fail TransportError.InvalidPeers
+        }
+    }
+    for peer in sorted {
+        if peer.port == 0 {
+            fail TransportError.InvalidPeers
+        }
+    }
+    let channels = Vec.new_linear<MessageChannel>()
+    let outgoing = Vec.new_linear<MessageChannel>()
+    let ids: Vec<u64> = []
+    let ports: Vec<u16> = []
+    for peer in sorted {
+        channels.push_linear(MessageChannel.new())
+        outgoing.push_linear(MessageChannel.new())
+        ids.push(peer.id)
+        ports.push(peer.port)
+    }
+    TcpNetwork { channels, outgoing, ids, ports, timeout_sec: timeout.sec, timeout_nsec: timeout.nsec }
+}
+
+priv fn TcpNetwork.index(network: TcpNetwork, id: u64) -> Option<u64> {
+    for index in 0..network.ids.len() {
+        if network.ids[index] == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+pub fn TcpNetwork.send(network: TcpNetwork, to: u64, move message: raft.raftpb.Message) -> () fails { TransportError } {
+    let index = TcpNetwork.index(network, to) ?? fail TransportError.UnknownPeer { id: to }
+    let channel = network.outgoing.view_linear()[index]
+    channel.send(move message)?
+}
+
+pub fn TcpNetwork.try_outgoing(network: TcpNetwork, id: u64) -> Option<raft.raftpb.Message> fails { TransportError } {
+    let index = TcpNetwork.index(network, id) ?? fail TransportError.UnknownPeer { id }
+    let channel = network.outgoing.view_linear()[index]
+    channel.try_receive()
+}
+
+pub fn TcpNetwork.try_receive(network: TcpNetwork, id: u64) -> Option<raft.raftpb.Message> fails { TransportError } {
+    let index = TcpNetwork.index(network, id) ?? fail TransportError.UnknownPeer { id }
+    let channel = network.channels.view_linear()[index]
+    channel.try_receive()
+}
+
+pub fn TcpNetwork.deliver(network: TcpNetwork, id: u64, move message: raft.raftpb.Message) -> () fails { TransportError } {
+    let index = TcpNetwork.index(network, id) ?? fail TransportError.UnknownPeer { id }
+    let channel = network.channels.view_linear()[index]
+    channel.send(move message)?
+}
+
+pub fn TcpNetwork.close(move network: TcpNetwork) -> () {
+    let TcpNetwork { channels, outgoing, .. } = move network
+    Vec.drain_with(move channels, |move channel| channel.close())
+    Vec.drain_with(move outgoing, |move channel| channel.close())
+}
+
+impl Network for TcpNetwork {
+    fn send(network: TcpNetwork, to: u64, move message: raft.raftpb.Message) -> () fails { TransportError } {
+        TcpNetwork.send(network, to, move message)?
+    }
+
+    fn try_receive(network: TcpNetwork, id: u64) -> Option<raft.raftpb.Message> fails { TransportError } {
+        TcpNetwork.try_receive(network, id)?
+    }
+}
+
+priv fn transport_pause(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return true
+    }
+    let _ = std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) ?? {}
+    cancel.is_cancelled()
+}
+
+pub fn tcp_send_loop(network: TcpNetwork, to: u64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    while !cancel.is_cancelled() {
+        let next = network.try_outgoing(to)?
+        match move next {
+            .None => {
+                let _ = transport_pause(cancel)
+            },
+            .Some(message) => {
+                let index = TcpNetwork.index(network, to) ?? fail TransportError.UnknownPeer { id: to }
+                let timeout = std.os.Timespec { sec: network.timeout_sec, nsec: network.timeout_nsec }
+                try {
+                    tcp_send(network.ports[index], message, .Some(timeout))?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail TransportError.Io { kind },
+                    error => fail error,
+                }
+            },
+        }
+    }
+}
+
+pub fn tcp_serve_loop(listener: std.os.Fd, network: TcpNetwork, id: u64, cancel: std.tasks.CancelToken) -> () needs { std.sys.Net, std.tasks.Tasks } fails { TransportError } {
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail TransportError.Io { kind },
+    }
+    while !cancel.is_cancelled() {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    .None
+                } else {
+                    fail TransportError.Io { kind }
+                }
+            },
+        }
+        match move accepted {
+            .None => {
+                let _ = transport_pause(cancel)
+            },
+            .Some(client) => {
+                errdefer std.sys.Net.close_quiet(move client)
+                try {
+                    std.sys.Net.set_nonblocking(client, false)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail TransportError.Io { kind },
+                }
+                let message: raft.raftpb.Message = try {
+                    read_frame(client)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail TransportError.Io { kind },
+                    error => fail error,
+                }
+                network.deliver(id, move message)?
+                std.sys.Net.close_quiet(move client)
+            },
+        }
+    }
+}

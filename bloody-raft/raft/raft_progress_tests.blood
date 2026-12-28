@@ -1,0 +1,226 @@
+namespace raft
+
+@derive(Copy)
+priv struct LeaderAppRespCase {
+    index: u64
+    reject: bool
+    expected_match: u64
+    expected_next: u64
+    expected_messages: u64
+    expected_index: u64
+    expected_commit: u64
+}
+
+test "M6 core leader append responses update progress and messages" {
+    let cases: Vec<LeaderAppRespCase> = [
+        LeaderAppRespCase { index: 3, reject: true, expected_match: 0, expected_next: 3, expected_messages: 0, expected_index: 0, expected_commit: 0 },
+        LeaderAppRespCase { index: 2, reject: true, expected_match: 0, expected_next: 2, expected_messages: 1, expected_index: 1, expected_commit: 0 },
+        LeaderAppRespCase { index: 2, reject: false, expected_match: 2, expected_next: 4, expected_messages: 2, expected_index: 2, expected_commit: 2 },
+        LeaderAppRespCase { index: 0, reject: false, expected_match: 0, expected_next: 4, expected_messages: 1, expected_index: 0, expected_commit: 0 },
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        let storage = MemoryStorage.new()
+        storage.append(test_entries(0, [0, 1, 1]))?
+        node.raft_log = RaftLog.new(move storage)?
+        node.become_candidate()?
+        node.become_leader()?
+        let _ = read_test_messages(mut node)?
+        let term = node.term
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(2), message_type: .Some(.MsgAppResp), index: .Some(case.index),
+            term: .Some(term), reject: .Some(case.reject), reject_hint: .Some(case.index),
+        }))?
+        let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+        assert progress.r#match == case.expected_match
+        assert progress.next == case.expected_next
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == case.expected_messages
+        for message in messages {
+            assert (message.index ?? 0) == case.expected_index
+            assert (message.commit ?? 0) == case.expected_commit
+        }
+    }
+}
+
+test "M6 core broadcast beat sends empty heartbeats with progress commits" {
+    let storage = MemoryStorage.new()
+    storage.apply_snapshot(raft.raftpb.Snapshot {
+        metadata: .Some(raft.raftpb.SnapshotMetadata {
+            index: .Some(1000), term: .Some(1),
+            conf_state: .Some(raft.raftpb.ConfState { voters: [1, 2, 3] }),
+        }),
+    })?
+    let node = Raft.new(test_config(1, storage))?
+    node.term = 1
+    node.become_candidate()?
+    node.become_leader()?
+    for index in 0..10 {
+        assert append_entry(mut node, [raft.raftpb.Entry { index: .Some(index + 1) }])?
+    }
+    advance_test_messages(mut node)?
+    let last = node.raft_log.last_index()?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.r#match = 5
+        progress.next = 6
+        node.trk.progress.insert(2, progress)
+    }
+    if node.trk.progress.get_cloned(3) is .Some(progress) {
+        progress.r#match = last
+        progress.next = last + 1
+        node.trk.progress.insert(3, progress)
+    }
+    let _ = node.step(.Some(raft.raftpb.Message { message_type: .Some(.MsgBeat) }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 2
+    let committed = node.raft_log.committed
+    for index in 0..messages.len() {
+        let message = messages[index]
+        assert message.message_type is .Some(.MsgHeartbeat)
+        assert (message.index ?? 0) == 0
+        assert (message.log_term ?? 0) == 0
+        assert message.entries.is_empty()
+        assert message.to_id == .Some(index + 2)
+        let matched = if index == 0 { 5 } else { last }
+        assert (message.commit ?? 0) == std.num.min(committed, matched)
+    }
+}
+
+test "M6 core receive beat only broadcasts for leaders" {
+    let cases: Vec<(StateType, u64)> = [(.StateLeader, 2), (.StateCandidate, 0), (.StateFollower, 0)]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2, 3])?
+        let storage = MemoryStorage.new()
+        storage.append(test_entries(0, [0, 1, 1]))?
+        node.raft_log = RaftLog.new(move storage)?
+        node.term = 1
+        node.state = case.0
+        let _ = node.step(.Some(raft.raftpb.Message {
+            from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+        }))?
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == case.1
+        for message in messages {
+            assert message.message_type is .Some(.MsgHeartbeat)
+        }
+    }
+}
+
+test "M6 core leader increases next only in replicate state" {
+    let cases: Vec<(raft.tracker.StateType, u64, u64)> = [
+        (raft.tracker.StateType.StateReplicate, 2, 6),
+        (raft.tracker.StateType.StateProbe, 2, 2),
+    ]
+    for case in cases {
+        let node = new_test_raft(1, [1, 2])?
+        let _ = node.raft_log.append(test_entries(1, [1, 2, 3]))?
+        node.become_candidate()?
+        node.become_leader()?
+        if node.trk.progress.get_cloned(2) is .Some(progress) {
+            progress.state = case.0
+            progress.next = case.1
+            node.trk.progress.insert(2, progress)
+        }
+        let _ = node.step(.Some(proposal_message(std.bytes.of_str("somedata"))))?
+        let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+        assert progress.next == case.2
+    }
+}
+
+test "M6 core send append for progress probe" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = read_test_messages(mut node)?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_probe()
+        node.trk.progress.insert(2, progress)
+    }
+    for round in 0..3 {
+        if round == 0 {
+            assert append_entry(mut node, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+            node.send_append(2)?
+            let messages = read_test_messages(mut node)?
+            assert messages.len() == 1
+            assert (messages[0].index ?? 0) == 0
+        }
+        let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+        assert progress.msg_app_flow_paused
+        for _ in 0..10 {
+            assert append_entry(mut node, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+            node.send_append(2)?
+            assert read_test_messages(mut node)?.is_empty()
+        }
+        for _ in 0..node.heartbeat_timeout {
+            let _ = node.step(.Some(raft.raftpb.Message {
+                from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgBeat),
+            }))?
+        }
+        let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+        assert progress.msg_app_flow_paused
+        let messages = read_test_messages(mut node)?
+        assert messages.len() == 1
+        assert messages[0].message_type is .Some(.MsgHeartbeat)
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgHeartbeatResp),
+    }))?
+    let messages = read_test_messages(mut node)?
+    assert messages.len() == 1
+    assert (messages[0].index ?? 0) == 0
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.msg_app_flow_paused
+}
+
+test "M6 core send append for progress replicate" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = read_test_messages(mut node)?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_replicate()
+        node.trk.progress.insert(2, progress)
+    }
+    for _ in 0..10 {
+        assert append_entry(mut node, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+        node.send_append(2)?
+        assert read_test_messages(mut node)?.len() == 1
+    }
+}
+
+test "M6 core send append for progress snapshot" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = read_test_messages(mut node)?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.become_snapshot(10)
+        node.trk.progress.insert(2, progress)
+    }
+    for _ in 0..10 {
+        assert append_entry(mut node, [raft.raftpb.Entry { data: .Some(std.bytes.of_str("somedata")) }])?
+        node.send_append(2)?
+        assert read_test_messages(mut node)?.is_empty()
+    }
+}
+
+test "M6 core receive unreachable moves replicate progress to probe" {
+    let storage = storage_with_peers([1, 2])?
+    storage.append(test_entries(1, [1, 2, 3]))?
+    let node = Raft.new(test_config(1, storage))?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = read_test_messages(mut node)?
+    if node.trk.progress.get_cloned(2) is .Some(progress) {
+        progress.r#match = 3
+        progress.become_replicate()
+        progress.next = 6
+        node.trk.progress.insert(2, progress)
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), to_id: .Some(1), message_type: .Some(.MsgUnreachable),
+    }))?
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.state is .StateProbe
+    assert progress.next == progress.r#match + 1
+}

@@ -1,0 +1,208 @@
+namespace raft
+
+priv fn membership_change(change_type: raft.raftpb.ConfChangeType, node_id: u64) -> raft.raftpb.ConfChangeV2 {
+    raft.raftpb.conf_change_v1_as_v2(raft.raftpb.ConfChange {
+        change_type: .Some(change_type), node_id: .Some(node_id),
+    })
+}
+
+test "M6 core step config sets pending conf index" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let index = node.raft_log.last_index()?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { entry_type: .Some(.EntryConfChange) }],
+    }))?
+    assert node.raft_log.last_index()? == index + 1
+    assert node.pending_conf_index == index + 1
+}
+
+test "M6 core step ignores second pending config" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { entry_type: .Some(.EntryConfChange) }],
+    }))?
+    let index = node.raft_log.last_index()?
+    let pending = node.pending_conf_index
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry { entry_type: .Some(.EntryConfChange) }],
+    }))?
+    let entries = node.raft_log.entries(index + 1, std.u64.MAX)?
+    assert entries.len() == 1
+    assert entries[0].entry_type == .Some(.EntryNormal)
+    assert entries[0].term == .Some(1)
+    assert entries[0].index == .Some(3)
+    assert entries[0].data is .None
+    assert node.pending_conf_index == pending
+}
+
+test "M6 core new leader pending config uses uncommitted index" {
+    for add_entry in [false, true] {
+        let node = new_test_raft(1, [1, 2])?
+        if add_entry {
+            assert append_entry(mut node, [raft.raftpb.Entry { entry_type: .Some(.EntryNormal) }])?
+        }
+        node.become_candidate()?
+        node.become_leader()?
+        let expected = if add_entry { 1 } else { 0 }
+        assert node.pending_conf_index == expected
+    }
+}
+
+test "M6 core add node" {
+    let node = new_test_raft(1, [1])?
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddNode, 2))?
+    assert node.trk.voter_nodes() == [1, 2]
+}
+
+test "M6 core add learner promote and demote" {
+    let node = new_test_raft(1, [1])?
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddLearnerNode, 2))?
+    assert !node.is_learner
+    assert (node.trk.learner_nodes() ?? []) == [2]
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.is_learner
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddNode, 2))?
+    let progress = node.trk.progress.get_view(2) ?? fail RaftError.Message { message: "missing progress" }
+    assert !progress.is_learner
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddLearnerNode, 1))?
+    let progress = node.trk.progress.get_view(1) ?? fail RaftError.Message { message: "missing progress" }
+    assert progress.is_learner
+    assert node.is_learner
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddNode, 1))?
+    let progress = node.trk.progress.get_view(1) ?? fail RaftError.Message { message: "missing progress" }
+    assert !progress.is_learner
+    assert !node.is_learner
+}
+
+test "M6 core add node check quorum does not trigger immediate election" {
+    let node = new_test_raft(1, [1])?
+    node.check_quorum = true
+    node.become_candidate()?
+    node.become_leader()?
+    for _ in 0..node.election_timeout - 1 {
+        let _ = node.tick()?
+    }
+    let _ = node.apply_conf_change(membership_change(.ConfChangeAddNode, 2))?
+    let _ = node.tick()?
+    assert node.state is .StateLeader
+    for _ in 0..node.election_timeout {
+        let _ = node.tick()?
+    }
+    assert node.state is .StateFollower
+}
+
+test "M6 core remove node" {
+    let node = new_test_raft(1, [1, 2])?
+    let _ = node.apply_conf_change(membership_change(.ConfChangeRemoveNode, 2))?
+    assert node.trk.voter_nodes() == [1]
+    let failed = try {
+        let _ = node.apply_conf_change(membership_change(.ConfChangeRemoveNode, 1))?
+        false
+    } catch {
+        raft.confchange.ConfChangeError.Message { message } => message == "removed all voters"
+        failure => fail failure
+    }
+    assert failed
+}
+
+test "M6 core remove learner" {
+    let node = network_raft(1, learner_conf_state())?
+    let _ = node.apply_conf_change(membership_change(.ConfChangeRemoveNode, 2))?
+    assert node.trk.voter_nodes() == [1]
+    assert node.trk.learner_nodes() is .None
+    let failed = try {
+        let _ = node.apply_conf_change(membership_change(.ConfChangeRemoveNode, 1))?
+        false
+    } catch {
+        raft.confchange.ConfChangeError.Message { message } => message == "removed all voters"
+        failure => fail failure
+    }
+    assert failed
+}
+
+test "M6 core promotable" {
+    let cases: Vec<(Vec<u64>, bool)> = [([1], true), ([1, 2, 3], true), ([], false), ([2, 3], false)]
+    for case in cases {
+        let node = new_test_raft(1, case.0.clone())?
+        assert node.promotable() == case.1
+    }
+}
+
+test "M6 core raft nodes are sorted" {
+    let cases: Vec<Vec<u64>> = [[1, 2, 3], [3, 2, 1]]
+    for ids in cases {
+        let node = new_test_raft(1, ids)?
+        assert node.trk.voter_nodes() == [1, 2, 3]
+    }
+}
+
+priv fn campaign_while_leader(pre_vote: bool) -> () fails { RaftError, LogError, raft.tracker.TrackerError, raft.confchange.ConfChangeError, raft.raftpb.ConfStateError } {
+    let config = test_config(1, storage_with_peers([1])?)
+    config.election_tick = 5
+    config.pre_vote = pre_vote
+    let node = Raft.new(config)?
+    assert node.state is .StateFollower
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    }))?
+    advance_test_messages(mut node)?
+    assert node.state is .StateLeader
+    let term = node.term
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(1), to_id: .Some(1), message_type: .Some(.MsgHup),
+    }))?
+    advance_test_messages(mut node)?
+    assert node.state is .StateLeader
+    assert node.term == term
+}
+
+test "M6 core campaign while leader" {
+    campaign_while_leader(false)?
+}
+
+test "M6 core pre-campaign while leader" {
+    campaign_while_leader(true)?
+}
+
+test "M6 core commit after remove node reduces quorum" {
+    let node = new_test_raft(1, [1, 2])?
+    node.become_candidate()?
+    node.become_leader()?
+    let change = raft.raftpb.ConfChange {
+        change_type: .Some(.ConfChangeRemoveNode), node_id: .Some(2),
+    }
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {
+            entry_type: .Some(.EntryConfChange), data: .Some(raft.raftpb.ConfChange.encode(change)),
+        }],
+    }))?
+    assert next_test_entries(mut node)?.is_empty()
+    let change_index = node.raft_log.last_index()?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        message_type: .Some(.MsgProp),
+        entries: [raft.raftpb.Entry {
+            entry_type: .Some(.EntryNormal), data: .Some(std.bytes.of_str("hello")),
+        }],
+    }))?
+    let _ = node.step(.Some(raft.raftpb.Message {
+        from_id: .Some(2), message_type: .Some(.MsgAppResp), index: .Some(change_index),
+    }))?
+    let entries = next_test_entries(mut node)?
+    assert entries.len() == 2
+    assert (entries[0].entry_type ?? .EntryNormal) is .EntryNormal
+    assert entries[0].data is .None
+    assert (entries[1].entry_type ?? .EntryNormal) is .EntryConfChange
+    let _ = node.apply_conf_change(raft.raftpb.conf_change_v1_as_v2(change))?
+    let entries = next_test_entries(mut node)?
+    assert entries.len() == 1
+    assert (entries[0].entry_type ?? .EntryNormal) is .EntryNormal
+    assert entries[0].data == .Some(std.bytes.of_str("hello"))
+}

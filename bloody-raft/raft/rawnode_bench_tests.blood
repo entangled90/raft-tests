@@ -1,0 +1,38 @@
+namespace raft
+
+priv fn run_rawnode_bench(mut b: std.perf.Bencher, peers: Vec<u64>) -> u64 {
+    let acc: u64 = 0
+    try {
+        let raw = RawNode.new(bench_config(peers)?)?
+        let _ = raw.campaign()?
+        let _ = stabilize_bench(mut raw)?
+        while b.step() {
+            let _ = raw.propose(std.bytes.of_str("foo"))?
+            let applied = stabilize_bench(mut raw)?
+            acc = acc.wrapping_add(applied)
+        }
+    } catch {
+        _ => { assert false }
+    }
+    acc
+}
+
+pub fn bench_rawnode_single(mut b: std.perf.Bencher) -> u64 {
+    run_rawnode_bench(mut b, [1])
+}
+
+pub fn bench_rawnode_two_voters(mut b: std.perf.Bencher) -> u64 {
+    run_rawnode_bench(mut b, [1, 2])
+}
+
+test "rawnode benchmark workload applies every proposal" {
+    let raw = RawNode.new(bench_config([1])?)?
+    let _ = raw.campaign()?
+    let _ = stabilize_bench(mut raw)?
+    let applied: u64 = 0
+    for _ in 0..8 {
+        let _ = raw.propose(std.bytes.of_str("foo"))?
+        applied = stabilize_bench(mut raw)?
+    }
+    assert applied == 9
+}
