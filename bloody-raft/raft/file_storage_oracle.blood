@@ -1,0 +1,89 @@
+namespace raft.file_storage_oracle
+
+priv fn file_storage_oracle_cleanup(path: str) -> () needs { std.os.Libc } {
+    std.os.remove_all(path) ?? ()
+}
+
+priv fn file_storage_oracle_entries() -> Vec<raft.raftpb.Entry> {
+    [
+        raft.raftpb.Entry {
+            entry_type: .Some(.EntryNormal),
+            term: .Some(1),
+            index: .Some(1),
+            data: .Some(std.bytes.of_str("one")),
+        },
+        raft.raftpb.Entry {
+            entry_type: .Some(.EntryNormal),
+            term: .Some(2),
+            index: .Some(2),
+            data: .Some(std.bytes.of_str("two")),
+        },
+        raft.raftpb.Entry {
+            entry_type: .Some(.EntryNormal),
+            term: .Some(3),
+            index: .Some(3),
+            data: .Some(std.bytes.of_str("three")),
+        },
+    ]
+}
+
+priv fn run() -> str needs { std.os.Libc } fails { std.os.Errno, raft.FileStorageError, raft.LogError } {
+    let directory = std.os.temp_dir(".", "raft-file-storage-oracle")?
+    defer file_storage_oracle_cleanup(directory)
+    let path = directory.clone()
+    path.push("/raft.state")
+    let storage = raft.FileStorage.open(path)?
+    let empty_initial = storage.initial_state()
+    let empty = storage.canonical()
+    storage.set_hard_state(.Some(raft.raftpb.HardState { term: .Some(1) }))
+    storage.append(file_storage_oracle_entries())?
+    let created = storage.create_snapshot(2, .Some(raft.raftpb.ConfState {
+        voters: [1],
+        auto_leave: .Some(false),
+    }), .Some(std.bytes.of_str("snapshot")))?
+    storage.compact(1)?
+    storage.persist(.Some(raft.raftpb.HardState {
+        term: .Some(8),
+        vote: .Some(1),
+        commit: .Some(3),
+    }), [raft.raftpb.Entry {
+        entry_type: .Some(.EntryNormal),
+        term: .Some(4),
+        index: .Some(3),
+        data: .Some(std.bytes.of_str("replacement")),
+    }], .None, false)?
+    storage.compact(2)?
+    storage.flush(true)?
+
+    let reopened = raft.FileStorage.open(path)?
+    let initial = reopened.initial_state()
+    let entries = reopened.entries(3, 4, std.u64.MAX)?
+    let stored = reopened.stored_entries()
+    let snapshot = reopened.snapshot()
+    let path_matches = reopened.path() == path
+    let hard_state = if initial.0 is .Some(state) {
+        std.text.to_hex(raft.raftpb.HardState.encode(state))
+    } else {
+        "None"
+    }
+    let conf_state = std.text.to_hex(raft.raftpb.ConfState.encode(initial.1))
+    let out = "schema=bloody-raft-file-storage-v1\n"
+    out.push("empty-initial-none=${empty_initial.0.is_none()}\n")
+    out.push("empty=$empty\n")
+    out.push("created=${std.text.to_hex(raft.raftpb.Snapshot.encode(created))}\n")
+    out.push("first=${reopened.first_index()} last=${reopened.last_index()} term=${reopened.term(3)?}\n")
+    out.push("entries=${raft.entries_canonical(entries)}\n")
+    out.push("stored=${raft.entries_canonical(stored)}\n")
+    out.push("snapshot=${std.text.to_hex(raft.raftpb.Snapshot.encode(snapshot))}\n")
+    out.push("hard=$hard_state conf=$conf_state path=$path_matches\n")
+    out.push("state=${reopened.canonical()}\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, raft.FileStorageError, raft.LogError } {
+    provide { std.os.Libc } {
+        let output = run()?
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0u8
+    }
+}

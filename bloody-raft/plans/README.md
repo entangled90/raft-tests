@@ -27,6 +27,7 @@ This folder is the coordination hub for the Blood port. M0 is merged with the TL
 | [M8-verification.md](M8-verification.md) | M8 trace-schema evidence, remaining TLC/verify/benchmark slices, and explicit proof boundaries |
 | [M8-benchmarks.md](M8-benchmarks.md) | Go/Blood RawNode timings, matched allocation counters, function/allocation hotspots, reproduction commands, and performance limitations |
 | [network-api.md](network-api.md) | Same-package Node runtime polling, deterministic memory transport, loopback TCP framing, smoke scenarios, and network limitations |
+| [file-storage-api.md](file-storage-api.md) | Syscall-backed file persistence, Ready flushing, format version 1, durability boundaries, and verification |
 | [issues/README.md](issues/README.md) | Coordination rules and dependency waves |
 | [issues/M0-foundation.md](issues/M0-foundation.md) | Repository, pinned references, TLC baseline, and Blood spikes |
 | [issues/M1-raftpb-types.md](issues/M1-raftpb-types.md) | Internal raftpb structs, `entryID`, and `logSlice` |

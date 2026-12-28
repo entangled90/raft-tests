@@ -8,7 +8,7 @@ instructions in its own README:
 - [`openraft/`](openraft/) — openraft (Rust), HTTP key-value store
 - [`aeron/`](aeron/) — Aeron Cluster (Java, UDP), echo service
 - [`camunda/`](camunda/) — zeebe-atomix-cluster (Java, TCP/Netty), echo service
-- [`bloody-raft/`](bloody-raft/) — bloody-raft (Blood), faithful port of etcd/raft's core library with a loopback TCP smoke transport; no disk persistence or network benchmark yet
+- [`bloody-raft/`](bloody-raft/) — bloody-raft (Blood), faithful port of etcd/raft's core library with a loopback TCP smoke transport and single-file storage (fsync optional); no network benchmark yet
 
 The AWS harness below is shared across all of them.
 

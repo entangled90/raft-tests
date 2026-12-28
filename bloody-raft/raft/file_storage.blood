@@ -1,0 +1,464 @@
+namespace raft
+
+pub const MAX_FILE_STORAGE_BYTES: u64 = 1_073_741_824
+
+priv const FILE_STORAGE_MAGIC: [u8; 8] = b"BRAFT\x00\x00\x00"
+priv const FILE_STORAGE_VERSION: u32 = 1
+priv const FILE_STORAGE_READ_CHUNK: u64 = 8192
+priv const FILE_STORAGE_MODE: u32 = 0o600
+
+@derive(Copy, Eq)
+pub enum FileStorageOperation {
+    Open
+    Read
+    Write
+    Sync
+    Close
+    Rename
+    SyncDirectory
+}
+
+@derive(Copy, Eq)
+pub enum FileStorageError {
+    EmptyPath
+    FileTooLarge { size: u64, maximum: u64 }
+    InvalidMagic
+    UnsupportedVersion { version: u64 }
+    UnexpectedEof { offset: u64, needed: u64, remaining: u64 }
+    InvalidHardStateFlag { flag: u8 }
+    InvalidEntryCount { count: u64, remaining: u64 }
+    InvalidProtobuf { offset: u64 }
+    ChecksumMismatch { expected: u32, actual: u32 }
+    TrailingBytes { remaining: u64 }
+    Io { operation: FileStorageOperation, code: i32 }
+}
+
+impl std.Show for FileStorageOperation {
+    fn show(operation: Self, mut out: str) {
+        match operation {
+            .Open => out.push("open")
+            .Read => out.push("read")
+            .Write => out.push("write")
+            .Sync => out.push("fsync")
+            .Close => out.push("close")
+            .Rename => out.push("rename")
+            .SyncDirectory => out.push("fsync directory")
+        }
+    }
+}
+
+impl std.Show for FileStorageError {
+    fn show(error: Self, mut out: str) {
+        match error {
+            .EmptyPath => out.push("file storage path is empty")
+            .FileTooLarge { size, maximum } => out.push("file storage size $size exceeds maximum $maximum")
+            .InvalidMagic => out.push("invalid file storage magic")
+            .UnsupportedVersion { version } => out.push("unsupported file storage version $version")
+            .UnexpectedEof { offset, needed, remaining } => out.push("file storage EOF at $offset: needed $needed bytes, remaining $remaining")
+            .InvalidHardStateFlag { flag } => out.push("invalid file storage HardState flag $flag")
+            .InvalidEntryCount { count, remaining } => out.push("invalid file storage entry count $count with $remaining bytes remaining")
+            .InvalidProtobuf { offset } => out.push("invalid file storage protobuf at $offset")
+            .ChecksumMismatch { expected, actual } => out.push("file storage checksum mismatch: expected $expected, actual $actual")
+            .TrailingBytes { remaining } => out.push("file storage has $remaining trailing bytes")
+            .Io { operation, code } => out.push("file storage $operation failed with errno $code")
+        }
+    }
+}
+
+pub struct FileStorage {
+    priv path: str
+    priv memory: MemoryStorage
+}
+
+priv struct FileDecoder {
+    bytes: Vec<u8>
+    offset: u64 = 0
+    limit: u64
+}
+
+priv fn file_io_error(operation: FileStorageOperation, error: std.os.Errno) -> FileStorageError {
+    FileStorageError.Io { operation, code: error.code }
+}
+
+priv fn FileDecoder.remaining(decoder: FileDecoder) -> u64 {
+    decoder.limit - decoder.offset
+}
+
+priv fn FileDecoder.require(decoder: FileDecoder, count: u64) -> () fails { FileStorageError } {
+    if count > decoder.remaining() {
+        fail .UnexpectedEof { offset: decoder.offset, needed: count, remaining: decoder.remaining() }
+    }
+}
+
+priv fn FileDecoder.read_u8(mut decoder: FileDecoder) -> u8 fails { FileStorageError } {
+    decoder.require(1)?
+    let value = decoder.bytes[decoder.offset]
+    decoder.offset += 1
+    value
+}
+
+priv fn FileDecoder.read_u32_le(mut decoder: FileDecoder) -> u32 fails { FileStorageError } {
+    decoder.require(4)?
+    let at = decoder.offset
+    let value = decoder.bytes[at].to_u32() |
+        (decoder.bytes[at + 1].to_u32() << 8) |
+        (decoder.bytes[at + 2].to_u32() << 16) |
+        (decoder.bytes[at + 3].to_u32() << 24)
+    decoder.offset += 4
+    value
+}
+
+priv fn FileDecoder.read_u64_le(mut decoder: FileDecoder) -> u64 fails { FileStorageError } {
+    decoder.require(8)?
+    let at = decoder.offset
+    let value = decoder.bytes[at].to_u64() |
+        (decoder.bytes[at + 1].to_u64() << 8) |
+        (decoder.bytes[at + 2].to_u64() << 16) |
+        (decoder.bytes[at + 3].to_u64() << 24) |
+        (decoder.bytes[at + 4].to_u64() << 32) |
+        (decoder.bytes[at + 5].to_u64() << 40) |
+        (decoder.bytes[at + 6].to_u64() << 48) |
+        (decoder.bytes[at + 7].to_u64() << 56)
+    decoder.offset += 8
+    value
+}
+
+priv fn FileDecoder.read_bytes(mut decoder: FileDecoder) -> Vec<u8> fails { FileStorageError } {
+    let size = decoder.read_u64_le()?
+    decoder.require(size)?
+    let start = decoder.offset
+    decoder.offset += size
+    decoder.bytes.slice(start, decoder.offset)
+}
+
+priv fn decode_file_hard_state(bytes: Vec<u8>, offset: u64) -> raft.raftpb.HardState fails { FileStorageError } {
+    try {
+        raft.raftpb.HardState.decode(bytes.view_of(), proto.Options.standard())?
+    } catch {
+        proto.Error { .. } => fail FileStorageError.InvalidProtobuf { offset },
+    }
+}
+
+priv fn decode_file_snapshot(bytes: Vec<u8>, offset: u64) -> raft.raftpb.Snapshot fails { FileStorageError } {
+    try {
+        raft.raftpb.Snapshot.decode(bytes.view_of(), proto.Options.standard())?
+    } catch {
+        proto.Error { .. } => fail FileStorageError.InvalidProtobuf { offset },
+    }
+}
+
+priv fn decode_file_entry(bytes: Vec<u8>, offset: u64) -> raft.raftpb.Entry fails { FileStorageError } {
+    try {
+        raft.raftpb.Entry.decode(bytes.view_of(), proto.Options.standard())?
+    } catch {
+        proto.Error { .. } => fail FileStorageError.InvalidProtobuf { offset },
+    }
+}
+
+priv fn decode_file_storage(move bytes: Vec<u8>) -> MemoryStorage fails { FileStorageError } {
+    if bytes.is_empty() {
+        return MemoryStorage.new()
+    }
+    if bytes.len() > MAX_FILE_STORAGE_BYTES {
+        fail .FileTooLarge { size: bytes.len(), maximum: MAX_FILE_STORAGE_BYTES }
+    }
+    if bytes.len() < FILE_STORAGE_MAGIC.len() {
+        fail .UnexpectedEof { offset: 0, needed: FILE_STORAGE_MAGIC.len(), remaining: bytes.len() }
+    }
+    for index in 0..FILE_STORAGE_MAGIC.len() {
+        if bytes[index] != FILE_STORAGE_MAGIC[index] {
+            fail .InvalidMagic
+        }
+    }
+    if bytes.len() < 16 {
+        fail .UnexpectedEof { offset: bytes.len(), needed: 16 - bytes.len(), remaining: 0 }
+    }
+    let checksum_at = bytes.len() - 4
+    let expected = bytes[checksum_at].to_u32() |
+        (bytes[checksum_at + 1].to_u32() << 8) |
+        (bytes[checksum_at + 2].to_u32() << 16) |
+        (bytes[checksum_at + 3].to_u32() << 24)
+    let actual = std.hash.crc32(bytes.view_of()[0..checksum_at])
+    if expected != actual {
+        fail .ChecksumMismatch { expected, actual }
+    }
+    let decoder = FileDecoder { bytes, limit: checksum_at }
+    for _ in 0..FILE_STORAGE_MAGIC.len() {
+        decoder.read_u8()?
+    }
+    let version = decoder.read_u32_le()?
+    if version != FILE_STORAGE_VERSION {
+        fail .UnsupportedVersion { version: version.to_u64() }
+    }
+    let hard_state_flag = decoder.read_u8()?
+    let hard_state: Option<raft.raftpb.HardState> = if hard_state_flag == 0 {
+        .None
+    } else {
+        if hard_state_flag != 1 {
+            fail .InvalidHardStateFlag { flag: hard_state_flag }
+        }
+        let payload_offset = decoder.offset + 8
+        let payload = decoder.read_bytes()?
+        .Some(decode_file_hard_state(payload, payload_offset)?)
+    }
+    let snapshot_offset = decoder.offset + 8
+    let snapshot = decode_file_snapshot(decoder.read_bytes()?, snapshot_offset)?
+    let count = decoder.read_u64_le()?
+    if count == 0 || count > decoder.remaining() / 8 {
+        fail .InvalidEntryCount { count, remaining: decoder.remaining() }
+    }
+    let entries: Vec<raft.raftpb.Entry> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let payload_offset = decoder.offset + 8
+        let payload = decoder.read_bytes()?
+        entries.push(decode_file_entry(payload, payload_offset)?)
+    }
+    if decoder.remaining() != 0 {
+        fail .TrailingBytes { remaining: decoder.remaining() }
+    }
+    MemoryStorage { hard_state, snapshot, ents: entries }
+}
+
+priv fn push_file_bytes(mut out: std.bytes.Bytes, bytes: [u8]) -> () fails { FileStorageError } {
+    if bytes.len() > MAX_FILE_STORAGE_BYTES || out.len() > MAX_FILE_STORAGE_BYTES - bytes.len() {
+        fail .FileTooLarge { size: out.len() + bytes.len(), maximum: MAX_FILE_STORAGE_BYTES }
+    }
+    out.push_bytes(bytes)
+}
+
+priv fn push_file_u32(mut out: std.bytes.Bytes, value: u32) -> () fails { FileStorageError } {
+    if out.len() > MAX_FILE_STORAGE_BYTES - 4 {
+        fail .FileTooLarge { size: out.len() + 4, maximum: MAX_FILE_STORAGE_BYTES }
+    }
+    out.push_u32_le(value)
+}
+
+priv fn push_file_u64(mut out: std.bytes.Bytes, value: u64) -> () fails { FileStorageError } {
+    if out.len() > MAX_FILE_STORAGE_BYTES - 8 {
+        fail .FileTooLarge { size: out.len() + 8, maximum: MAX_FILE_STORAGE_BYTES }
+    }
+    out.push_u64_le(value)
+}
+
+priv fn encode_file_storage(storage: MemoryStorage) -> Vec<u8> fails { FileStorageError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_file_bytes(mut out, FILE_STORAGE_MAGIC)?
+    push_file_u32(mut out, FILE_STORAGE_VERSION)?
+    if storage.hard_state is .Some(state) {
+        push_file_bytes(mut out, [1])?
+        let encoded = raft.raftpb.HardState.encode(state)
+        push_file_u64(mut out, encoded.len())?
+        push_file_bytes(mut out, encoded.view_of())?
+    } else {
+        push_file_bytes(mut out, [0])?
+    }
+    let snapshot = raft.raftpb.Snapshot.encode(storage.snapshot)
+    push_file_u64(mut out, snapshot.len())?
+    push_file_bytes(mut out, snapshot.view_of())?
+    push_file_u64(mut out, storage.ents.len())?
+    for index in 0..storage.ents.len() {
+        let encoded = raft.raftpb.Entry.encode(storage.ents[index])
+        push_file_u64(mut out, encoded.len())?
+        push_file_bytes(mut out, encoded.view_of())?
+    }
+    let checksum = std.hash.crc32(out.view_of())
+    push_file_u32(mut out, checksum)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_file_descriptor(fd: std.os.Fd) -> Vec<u8> needs { std.os.Libc } fails { FileStorageError } {
+    let bytes = Vec.with_capacity<u8>(4096)
+    let chunk = std.bytes.Bytes.zeroed(FILE_STORAGE_READ_CHUNK)
+    while true {
+        let count: u64 = try {
+            std.os.read(fd, mut chunk)?
+        } catch {
+            error => fail file_io_error(.Read, error),
+        }
+        if count == 0 {
+            break
+        }
+        if bytes.len() > MAX_FILE_STORAGE_BYTES || count > MAX_FILE_STORAGE_BYTES - bytes.len() {
+            fail .FileTooLarge { size: bytes.len() + count, maximum: MAX_FILE_STORAGE_BYTES }
+        }
+        bytes.push_bytes(chunk.view_of()[0..count])
+    }
+    bytes
+}
+
+priv fn write_open_descriptor(fd: std.os.Fd, bytes: [u8], sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
+    try {
+        std.os.write_all(fd, bytes)?
+    } catch {
+        error => fail file_io_error(.Write, error),
+    }
+    if sync {
+        try {
+            std.os.sync(fd)?
+        } catch {
+            error => fail file_io_error(.Sync, error),
+        }
+    }
+}
+
+priv fn write_file_descriptor(path: str, bytes: [u8], sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
+    std.os.unlink_quiet(path)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd: std.os.Fd = try {
+        std.os.open(path, flags, FILE_STORAGE_MODE)?
+    } catch {
+        error => fail file_io_error(.Open, error),
+    }
+    let outcome: std.Result<(), FileStorageError> = try {
+        write_open_descriptor(fd, bytes, sync)?
+        .Ok(())
+    } catch {
+        error => .Err(error),
+    }
+    match move outcome {
+        .Ok(()) => {
+            try {
+                std.os.close(move fd)?
+            } catch {
+                error => fail file_io_error(.Close, error),
+            }
+        },
+        .Err(error) => {
+            std.os.close_quiet(move fd)
+            fail error
+        },
+    }
+}
+
+pub fn FileStorage.open(path: str) -> FileStorage needs { std.os.Libc } fails { FileStorageError } {
+    if path.is_empty() {
+        fail .EmptyPath
+    }
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC
+    let fd: std.os.Fd = try {
+        std.os.open(path, flags, FILE_STORAGE_MODE)?
+    } catch {
+        error => fail file_io_error(.Open, error),
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = read_file_descriptor(fd)?
+    let memory = decode_file_storage(move bytes)?
+    FileStorage { path: path.clone(), memory }
+}
+
+pub fn FileStorage.path(storage: FileStorage) -> str {
+    storage.path.clone()
+}
+
+pub fn FileStorage.canonical(storage: FileStorage) -> str {
+    memory_storage_canonical(storage.memory)
+}
+
+pub fn FileStorage.flush(storage: FileStorage, sync: bool) -> () needs { std.os.Libc } fails { FileStorageError } {
+    let bytes = encode_file_storage(storage.memory)?
+    let temporary = storage.path.clone()
+    temporary.push(".tmp")
+    errdefer std.os.unlink_quiet(temporary)
+    write_file_descriptor(temporary, bytes.view_of(), sync)?
+    try {
+        std.os.rename(temporary, storage.path)?
+    } catch {
+        error => fail file_io_error(.Rename, error),
+    }
+    if sync {
+        let parent = std.path.parent(storage.path) ?? ""
+        let directory = if parent.is_empty() { "." } else { parent }
+        try {
+            std.os.sync_dir(directory)?
+        } catch {
+            error => fail file_io_error(.SyncDirectory, error),
+        }
+    }
+}
+
+pub fn FileStorage.initial_state(mut storage: FileStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) {
+    storage.memory.initial_state()
+}
+
+pub fn FileStorage.entries(storage: FileStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+    storage.memory.entries(lo, hi, max_size)?
+}
+
+pub fn FileStorage.term(storage: FileStorage, index: u64) -> u64 fails { LogError } {
+    storage.memory.term(index)?
+}
+
+pub fn FileStorage.last_index(storage: FileStorage) -> u64 {
+    storage.memory.last_index()
+}
+
+pub fn FileStorage.first_index(storage: FileStorage) -> u64 {
+    storage.memory.first_index()
+}
+
+pub fn FileStorage.snapshot(mut storage: FileStorage) -> raft.raftpb.Snapshot {
+    storage.memory.snapshot()
+}
+
+pub fn FileStorage.set_hard_state(mut storage: FileStorage, state: Option<raft.raftpb.HardState>) {
+    storage.memory.set_hard_state(state)
+}
+
+pub fn FileStorage.append(mut storage: FileStorage, entries: Vec<raft.raftpb.Entry>) -> () fails { LogError } {
+    storage.memory.append(entries)?
+}
+
+pub fn FileStorage.apply_snapshot(mut storage: FileStorage, snapshot: raft.raftpb.Snapshot) -> () fails { LogError } {
+    storage.memory.apply_snapshot(snapshot)?
+}
+
+pub fn FileStorage.create_snapshot(mut storage: FileStorage, index: u64, conf_state: Option<raft.raftpb.ConfState>, data: Option<Vec<u8>>) -> raft.raftpb.Snapshot fails { LogError } {
+    storage.memory.create_snapshot(index, conf_state, data)?
+}
+
+pub fn FileStorage.compact(mut storage: FileStorage, index: u64) -> () fails { LogError } {
+    storage.memory.compact(index)?
+}
+
+pub fn FileStorage.persist(mut storage: FileStorage, hard_state: Option<raft.raftpb.HardState>, entries: Vec<raft.raftpb.Entry>, snapshot: Option<raft.raftpb.Snapshot>, sync: bool) -> () needs { std.os.Libc } fails { LogError, FileStorageError } {
+    if snapshot is .Some(value) {
+        storage.memory.apply_snapshot(value)?
+    }
+    if hard_state is .Some(state) {
+        storage.memory.set_hard_state(.Some(state.clone()))
+    }
+    if !entries.is_empty() {
+        storage.memory.append(entries)?
+    }
+    storage.flush(sync)?
+}
+
+pub fn FileStorage.stored_entries(storage: FileStorage) -> Vec<raft.raftpb.Entry> {
+    storage.memory.stored_entries()
+}
+
+impl Storage for FileStorage {
+    fn initial_state(mut storage: FileStorage) -> (Option<raft.raftpb.HardState>, raft.raftpb.ConfState) fails { LogError } {
+        FileStorage.initial_state(mut storage)
+    }
+
+    fn entries(storage: FileStorage, lo: u64, hi: u64, max_size: u64) -> Vec<raft.raftpb.Entry> fails { LogError } {
+        FileStorage.entries(storage, lo, hi, max_size)?
+    }
+
+    fn term(storage: FileStorage, index: u64) -> u64 fails { LogError } {
+        FileStorage.term(storage, index)?
+    }
+
+    fn last_index(storage: FileStorage) -> u64 fails { LogError } {
+        FileStorage.last_index(storage)
+    }
+
+    fn first_index(storage: FileStorage) -> u64 fails { LogError } {
+        FileStorage.first_index(storage)
+    }
+
+    fn snapshot(mut storage: FileStorage) -> raft.raftpb.Snapshot fails { LogError } {
+        FileStorage.snapshot(mut storage)
+    }
+}

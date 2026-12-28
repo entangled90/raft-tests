@@ -2,6 +2,8 @@
 
 A faithful, deterministic Blood port of etcd/raft's core library. M1–M7 are complete, including exact proto2 wire codecs, quorum, tracker, log/storage, ConfChange, the core state machine, and caller-driven Ready/RawNode APIs. The asynchronous `Node` driver (etcd/raft `node.go`) is now ported as well — `raft/node.blood` with the `node_test.go` suite in `raft/node_tests.blood` and the end-to-end wiring oracle `raft/node_oracle.blood` (see [plans/node-api.md](plans/node-api.md)). The same `raft` package also has deterministic in-memory and loopback-only TCP smoke transports for three-node election/replication scenarios (see [plans/network-api.md](plans/network-api.md)). M8 is in progress with TraceLogger/NDJSON compatibility and execution traces, and still owns TLA+ validation, the supplemental Blood verify model, final cross-milestone coverage, and broader benchmarks.
 
+Caller-driven applications can also use the checksummed, atomically replaced file backend in `raft/file_storage.blood`; its explicit `read`/`write`/`fsync` persistence contract and versioned format are documented in [plans/file-storage-api.md](plans/file-storage-api.md).
+
 ## Initialization
 
 Run:
